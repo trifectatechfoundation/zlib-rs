@@ -568,8 +568,12 @@ impl State<'_> {
         let avail_in = self.bit_reader.bytes_remaining();
         let avail_out = self.writer.remaining();
 
-        if avail_in >= INFLATE_FAST_MIN_HAVE && avail_out >= INFLATE_FAST_MIN_LEFT {
+        if avail_in >= INFLATE_FAST_MIN_HAVE
+            && avail_out >= INFLATE_FAST_MIN_LEFT
+            && self.bit_reader.bits_in_buffer() < 8
+        {
             // SAFETY: INFLATE_FAST_MIN_HAVE is enough bytes remaining to satisfy the precondition.
+            // and the bit buffer does not contain a whole byte
             unsafe { inflate_fast_help(self, 0) };
             match self.mode {
                 Mode::Len => {}
@@ -624,9 +628,12 @@ impl State<'_> {
                         // space available. This means for many SIMD operations we don't need to process a
                         // remainder; we just copy blindly, and a later operation will overwrite the extra copied
                         // bytes
-                        if avail_in >= INFLATE_FAST_MIN_HAVE && avail_out >= INFLATE_FAST_MIN_LEFT {
+                        if avail_in >= INFLATE_FAST_MIN_HAVE
+                            && avail_out >= INFLATE_FAST_MIN_LEFT
+                            && self.bit_reader.bits_in_buffer() < 8
+                        {
                             restore!();
-                            // SAFETY: INFLATE_FAST_MIN_HAVE >= 15.
+                            // SAFETY: INFLATE_FAST_MIN_HAVE >= 15, and the bit buffer doesn't contain a whole byte
                             // Note that the restore macro does not do anything that would
                             // reduce the number of bytes available.
                             unsafe { inflate_fast_help(self, 0) };
@@ -1880,7 +1887,8 @@ impl State<'_> {
 /// # Safety
 ///
 /// `state.bit_reader` must have at least 15 bytes available to read, as
-/// indicated by `state.bit_reader.bytes_remaining() >= 15`
+/// indicated by `state.bit_reader.bytes_remaining() >= 15`, and must not
+/// contain a whole byte in the bit buffer.
 unsafe fn inflate_fast_help(state: &mut State, start: usize) {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if crate::cpu_features::is_enabled_avx2_and_bmi2() {

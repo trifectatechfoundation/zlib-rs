@@ -3507,3 +3507,49 @@ fn inflate_rejects_window_bits_0_window_over_32_kib() {
         assert_eq!(inflateEnd(stream), Z_OK);
     });
 }
+
+// This issue is not fixed in zlib-ng yet and therefore we cannot test against zlib-ng
+#[test]
+fn test_bit_buffer_with_whole_bytes_does_not_rewind_past_next_in() {
+    use libz_rs_sys::*;
+
+    unsafe {
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+        assert_eq!(
+            inflateInit2_(
+                stream.as_mut_ptr(),
+                -15,
+                zlibVersion(),
+                core::mem::size_of::<z_stream>() as i32,
+            ),
+            Z_OK
+        );
+
+        let stream = stream.assume_init_mut();
+
+        assert_eq!(inflatePrime(stream, 16, 3), Z_OK);
+        assert_eq!(inflatePrime(stream, 2, 0), Z_OK);
+
+        // Now, the input buffer is 0b11000000...
+        // which is a deflate block with BFINAL=1 and BTYPE=01
+        // followed by seven zero bits to encode symbol 256 (end of block)
+        // i.e. there is an entire valid final empty deflate block in the input stream now
+
+        let mut input = [0u8; 32];
+        let mut output = [0xa5u8; 128];
+
+        stream.next_in = input.as_mut_ptr();
+        stream.avail_in = input.len() as u32;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as u32;
+
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(inflateEnd(stream), Z_OK);
+        assert_eq!(stream.next_in, input.as_mut_ptr());
+        assert_eq!(stream.avail_in, input.len() as u32);
+        assert_eq!(stream.total_in, 0);
+        assert_eq!(stream.total_out, 0);
+        assert_eq!(output, [0xa5; 128]);
+    }
+}
