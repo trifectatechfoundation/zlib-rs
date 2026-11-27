@@ -2276,9 +2276,11 @@ pub fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
     let buf = unsafe { allocation_start.as_ptr().add(align_offset) };
 
     let window_allocation = unsafe { buf.add(allocs.window_pos) };
-    let window = unsafe {
-        Window::from_padded_raw_parts(window_allocation, (1 << MAX_WBITS) + 64, 1 << MAX_WBITS)
-    };
+    let window_len = (1 << MAX_WBITS) + 64;
+    // Window accessors borrow the full backing buffer, including unused history and padding.
+    unsafe { window_allocation.write_bytes(0, window_len) };
+    let window =
+        unsafe { Window::from_padded_raw_parts(window_allocation, window_len, 1 << MAX_WBITS) };
     state.window = window;
 
     let state_allocation = unsafe { buf.add(allocs.state_pos).cast::<State>() };
