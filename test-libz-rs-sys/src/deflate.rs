@@ -3462,6 +3462,28 @@ mod deflate_prime {
     }
 }
 
+#[test]
+fn deflate_initializes_symbol_storage() {
+    use libz_rs_sys::*;
+    let mut stream = z_stream::default();
+    unsafe {
+        assert_eq!(
+            deflateInit2_(
+                &mut stream,
+                6,
+                Z_DEFLATED,
+                -15,
+                1,
+                Z_DEFAULT_STRATEGY,
+                zlibVersion(),
+                core::mem::size_of::<z_stream>() as i32,
+            ),
+            Z_OK
+        );
+        assert_eq!(deflateEnd(&mut stream), Z_OK);
+    }
+}
+
 mod stable_api {
     use core::mem::MaybeUninit;
 
