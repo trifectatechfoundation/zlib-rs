@@ -338,18 +338,19 @@ pub fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
 
         // FIXME: write_bytes is stable for NonNull since 1.80.0
         let prev_ptr = buf.add(allocs.prev_pos).cast::<Pos>();
-        prev_ptr.write_bytes(0, w_size);
+        prev_ptr.write_bytes(0u8, w_size);
         let prev = WeakSliceMut::from_raw_parts_mut(prev_ptr, w_size);
 
         let head_ptr = buf.add(allocs.head_pos).cast::<[Pos; HASH_SIZE]>();
         // Zero out the full array. `write_bytes` will write `1 * size_of<[Pos; HASH_SIZE]>` bytes.
-        head_ptr.write_bytes(0, 1);
+        head_ptr.write_bytes(0u8, 1);
         let head = WeakArrayMut::<Pos, HASH_SIZE>::from_ptr(head_ptr);
 
         let pending_ptr = buf.add(allocs.pending_pos).cast::<MaybeUninit<u8>>();
         let pending = Pending::from_raw_parts(pending_ptr, 4 * lit_bufsize);
 
-        let sym_buf_ptr = buf.add(allocs.sym_buf_pos);
+        let sym_buf_ptr = buf.add(allocs.sym_buf_pos).cast::<[u8; 3]>();
+        sym_buf_ptr.write_bytes(0u8, lit_bufsize);
         let sym_buf = SymBuf::from_raw_parts(sym_buf_ptr, lit_bufsize);
 
         (window, prev, head, pending, sym_buf)
