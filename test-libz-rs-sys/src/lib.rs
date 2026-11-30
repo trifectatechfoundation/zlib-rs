@@ -1239,8 +1239,6 @@ mod null {
             );
             assert_eq!(err, Z_OK);
 
-            let _ = strm.assume_init_mut();
-
             let err = inflateEnd(strm.as_mut_ptr());
             assert_eq!(err, Z_OK);
         }
