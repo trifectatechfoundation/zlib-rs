@@ -278,4 +278,12 @@ impl ReturnCode {
             _ => None,
         }
     }
+
+    pub fn is_ok(&self) -> bool {
+        *self == Self::Ok
+    }
+
+    pub fn is_err(&self) -> bool {
+        (*self as i32) < 0
+    }
 }

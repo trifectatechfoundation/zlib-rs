@@ -34,6 +34,7 @@ mod gz;
 #[cfg_attr(docsrs, doc(cfg(feature = "gz")))]
 #[cfg(feature = "gz")]
 pub use gz::*;
+use zlib_rs::deflate::DeflateStreamPartiallyInit;
 use zlib_rs::{MAX_WBITS, MIN_WBITS};
 
 use core::mem::MaybeUninit;
@@ -1610,13 +1611,10 @@ pub extern "C" fn compressBound(sourceLen: c_ulong) -> c_ulong {
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`deflateInit_`] or similar
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateEnd))]
 pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
-    match DeflateStream::from_stream_mut(strm) {
-        Some(stream) => match zlib_rs::deflate::end(stream) {
-            Ok(_) => ReturnCode::Ok as _,
-            Err(_) => ReturnCode::DataError as _,
-        },
-        None => ReturnCode::StreamError as _,
-    }
+    let Some(stream) = strm.cast::<MaybeUninit<z_stream>>().as_mut() else {
+        return ReturnCode::StreamError as _;
+    };
+    zlib_rs::deflate::end(stream) as _
 }
 
 /// This function is equivalent to [`deflateEnd`] followed by [`deflateInit_`], but does not free and reallocate the internal compression state.
@@ -1638,7 +1636,7 @@ pub unsafe extern "C" fn deflateEnd(strm: *mut z_stream) -> i32 {
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`deflateInit_`] or similar
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateReset))]
 pub unsafe extern "C" fn deflateReset(strm: *mut z_stream) -> i32 {
-    match DeflateStream::from_stream_mut(strm) {
+    match DeflateStreamPartiallyInit::from_stream_mut(strm) {
         Some(stream) => zlib_rs::deflate::reset(stream) as _,
         None => ReturnCode::StreamError as _,
     }
@@ -1654,7 +1652,7 @@ pub unsafe extern "C" fn deflateReset(strm: *mut z_stream) -> i32 {
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`deflateInit_`] or similar
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateResetKeep))]
 pub unsafe extern "C" fn deflateResetKeep(strm: *mut z_stream) -> c_int {
-    match DeflateStream::from_stream_mut(strm) {
+    match DeflateStreamPartiallyInit::from_stream_mut(strm) {
         Some(stream) => zlib_rs::deflate::reset_keep(stream) as _,
         None => ReturnCode::StreamError as _,
     }
@@ -1864,11 +1862,14 @@ pub unsafe extern "C" fn deflateUsed(strm: z_streamp, bits: *mut c_int) -> c_int
 ///     - `source` satisfies the requirements of `&mut *strm` and was initialized with [`deflateInit_`] or similar
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(deflateCopy))]
 pub unsafe extern "C" fn deflateCopy(dest: z_streamp, source: z_streamp) -> c_int {
-    let Some(dest) = (unsafe { dest.cast::<MaybeUninit<DeflateStream>>().as_mut() }) else {
+    let Some(dest) = (unsafe {
+        dest.cast::<MaybeUninit<DeflateStreamPartiallyInit>>()
+            .as_mut()
+    }) else {
         return ReturnCode::StreamError as _;
     };
 
-    let Some(source) = (unsafe { DeflateStream::from_stream_mut(source) }) else {
+    let Some(source) = (unsafe { DeflateStreamPartiallyInit::from_stream_mut(source) }) else {
         return ReturnCode::StreamError as _;
     };
 
