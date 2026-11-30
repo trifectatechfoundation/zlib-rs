@@ -363,7 +363,8 @@ impl Deflate {
         self.total_in = 0;
         self.total_out = 0;
 
-        crate::deflate::reset(self.stream());
+        // SAFETY: `reset` does not write uninit into any of the fields of `self.stream()`
+        crate::deflate::reset(unsafe { self.stream().as_partially_init() });
     }
 
     /// Compress `input` and write compressed bytes to `output`,
@@ -469,7 +470,8 @@ impl Deflate {
 
 impl Drop for Deflate {
     fn drop(&mut self) {
-        let _ = crate::deflate::end(self.stream());
+        // SAFETY: We don't write uninit
+        let _ = crate::deflate::end(unsafe { self.stream().as_partially_init().as_maybe_uninit() });
     }
 }
 
