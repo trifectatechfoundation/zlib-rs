@@ -2264,7 +2264,7 @@ pub const extern "C" fn zlibCompileFlags() -> c_ulong {
     flags
 }
 
-/// Returns the sliding dictionary being maintained by inflate.  
+/// Returns the sliding dictionary being maintained by inflate.
 ///
 /// `dictLength` is set to the number of bytes in the dictionary, and that many bytes are copied
 /// to `dictionary`. `dictionary` must have enough space, where `32768` bytes is
@@ -2302,7 +2302,7 @@ pub unsafe extern "C" fn inflateGetDictionary(
     ReturnCode::Ok as _
 }
 
-/// Returns the sliding dictionary being maintained by deflate.  
+/// Returns the sliding dictionary being maintained by deflate.
 ///
 /// `dictLength` is set to the number of bytes in the dictionary, and that many bytes are copied
 /// to `dictionary`. `dictionary` must have enough space, where `32768` bytes is
