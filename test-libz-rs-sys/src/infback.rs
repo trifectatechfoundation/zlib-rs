@@ -11,7 +11,7 @@ fn edge_cases() {
     assert_eq!(
         assert_eq_rs_ng! {
             {
-                let mut stream = MaybeUninit::uninit();
+                let mut stream = MaybeUninit::zeroed();
                 inflateBackInit_(
                     stream.as_mut_ptr(),
                     20,
@@ -27,7 +27,7 @@ fn edge_cases() {
     assert_eq!(
         assert_eq_rs_ng! {
             {
-                let mut stream = MaybeUninit::uninit();
+                let mut stream = MaybeUninit::zeroed();
                 inflateBackInit_(
                     stream.as_mut_ptr(),
                     15,
