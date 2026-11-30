@@ -1941,7 +1941,7 @@ pub unsafe extern "C" fn deflateInit_(
 ///
 ///  The stream's `zalloc`, `zfree` and `opaque` fields must be initialized before by the caller.
 ///  If `zalloc` and `zfree` are set to `NULL`, [`deflateInit_`] updates them to use default allocation functions.
-///  The `total_in`, `total_out`, `adler`, and `msg` fields are initialized.
+///  The `total_in`, `total_out`, `adler`, `state`, `msg` and `data_type` fields are initialized.
 ///
 /// The compression level must be [`Z_DEFAULT_COMPRESSION`], or between `0` and `9`:
 ///
@@ -2017,9 +2017,22 @@ pub unsafe extern "C" fn deflateInit2_(
         return ReturnCode::VersionError as _;
     }
 
-    let Some(strm) = (unsafe { strm.as_mut() }) else {
+    if strm.is_null() {
         return ReturnCode::StreamError as _;
-    };
+    }
+
+    // The stream may only be partially initialized since we only require
+    // the `zalloc`, `zfree` and `opaque` fields to be initialized
+    // Therefore we construct a new, fully initialized stream and assign
+    // back all the fields that we initialize to the original stream
+    let mut stream = z_stream::default();
+
+    // SAFETY: the caller guarantees these fields are initialized
+    unsafe {
+        stream.zalloc = *core::ptr::addr_of!((*strm).zalloc);
+        stream.zfree = *core::ptr::addr_of!((*strm).zfree);
+        stream.opaque = *core::ptr::addr_of!((*strm).opaque);
+    }
 
     let Ok(method) = Method::try_from(method) else {
         return ReturnCode::StreamError as _;
@@ -2037,7 +2050,23 @@ pub unsafe extern "C" fn deflateInit2_(
         strategy,
     };
 
-    zlib_rs::deflate::init(strm, config) as _
+    let result = zlib_rs::deflate::init(&mut stream, config) as _;
+
+    // Assign back all the now-initialized fields from `stream` to the
+    // user-provided stream, which may only be partially initialized
+    unsafe {
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).zalloc), stream.zalloc);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).zfree), stream.zfree);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).opaque), stream.opaque);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).total_in), stream.total_in);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).total_out), stream.total_out);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).adler), stream.adler);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).msg), stream.msg);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).state), stream.state);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).data_type), stream.data_type);
+    }
+
+    result
 }
 
 /// Fine tune deflate's internal compression parameters.
