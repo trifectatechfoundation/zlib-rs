@@ -686,6 +686,14 @@ pub fn prime(stream: &mut DeflateStream, mut bits: i32, value: i32) -> ReturnCod
         return ReturnCode::BufError;
     }
 
+    let need = (state.bit_writer.bits_valid as usize + bits as usize) >> 3;
+    if state.bit_writer.pending.remaining() < need {
+        if state.bit_writer.pending.capacity() - state.bit_writer.pending.pending < need {
+            return ReturnCode::BufError;
+        }
+        state.bit_writer.pending.compact();
+    }
+
     let mut put;
 
     loop {
@@ -4444,6 +4452,43 @@ mod test {
         ];
 
         fuzz_based_test(&input, config, &expected);
+    }
+
+    #[test]
+    fn prime_pending_capacity() {
+        let mut stream = z_stream::default();
+        let config = DeflateConfig {
+            level: 6,
+            method: Method::Deflated,
+            window_bits: -15,
+            mem_level: 1,
+            strategy: Strategy::Default,
+        };
+        assert_eq!(init(&mut stream, config), ReturnCode::Ok);
+
+        let deflate_stream = unsafe { DeflateStream::from_stream_mut(&mut stream) }.unwrap();
+
+        // mem_level = 1 => lit_bufsize = 128 => pending capacity = 512 bytes = 256 * 2 bytes.
+        for _ in 0..256 {
+            assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::Ok);
+        }
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::BufError);
+
+        // Partially flush 4 bytes from pending; compacting should allow 2 more 16-bit primes.
+        let mut out = [0u8; 4];
+        deflate_stream.next_out = out.as_mut_ptr();
+        deflate_stream.avail_out = out.len() as _;
+        assert_eq!(
+            deflate(deflate_stream, DeflateFlush::NoFlush),
+            ReturnCode::Ok
+        );
+        assert_eq!(deflate_stream.avail_out, 0);
+
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::Ok);
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::Ok);
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::BufError);
+
+        assert_eq!(end(&mut MaybeUninit::new(stream)), ReturnCode::Ok);
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
