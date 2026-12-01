@@ -1,13 +1,15 @@
 use core::ffi::c_void;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 
 use crate::allocate::Allocator;
 use crate::c_api::{in_func, internal_state, out_func};
 use crate::inflate::bitreader::BitReader;
 use crate::inflate::inftrees::{inflate_table, CodeType, InflateTable};
 use crate::inflate::{
-    Codes, Flags, InflateAllocOffsets, InflateConfig, InflateStream, Mode, State, Table, Window,
-    INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, INFLATE_STRICT, MAX_BITS, MAX_DIST_EXTRA_BITS,
+    Codes, Flags, InflateAllocOffsets, InflateConfig, InflateStream, InflateStreamPartiallyInit,
+    Mode, State, Table, Window, INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, INFLATE_STRICT,
+    MAX_BITS, MAX_DIST_EXTRA_BITS,
 };
 use crate::traceln;
 use crate::{c_api::z_stream, inflate::writer::Writer, ReturnCode};
@@ -68,8 +70,8 @@ pub fn back_init(stream: &mut z_stream, config: InflateConfig, window: Window) -
     unsafe { state_allocation.write(state) };
     stream.state = state_allocation.cast::<internal_state>();
 
-    // SAFETY: we've correctly initialized the stream to be an InflateStream
-    let Some(stream) = (unsafe { InflateStream::from_stream_mut(stream) }) else {
+    // SAFETY: we've correctly initialized the stream to be an InflateStreamPartiallyInit
+    let Some(stream) = (unsafe { InflateStreamPartiallyInit::from_stream_mut(stream) }) else {
         return ReturnCode::StreamError;
     };
 
@@ -956,8 +958,21 @@ unsafe fn inflate_fast_back(state: &mut State) {
     }
 }
 
-pub fn back_end<'a>(strm: &'a mut InflateStream<'a>) {
+/// # Safety
+///
+/// Callers must ensure that the `zalloc`, `zfree`, `opaque` and `state` fields
+/// of the stream are initialized.
+pub unsafe fn back_end(strm: &mut MaybeUninit<z_stream>) {
     // With infback the window is user-supplied, so we mustn't try to free it.
-    let _ = core::mem::replace(&mut strm.state.window, Window::empty());
+
+    // SAFETY: The state part of the z_stream must be initialized
+    // InflateStream and z_stream have the same layout
+    unsafe {
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*(strm.as_mut_ptr() as *mut InflateStream)).state.window),
+            Window::empty(),
+        )
+    };
+
     crate::inflate::end(strm);
 }

@@ -657,16 +657,13 @@ pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`inflateInit_`] or similar
+///     - `strm` was initialized with [`inflateInit_`] or similar
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateEnd))]
 pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
-    match InflateStream::from_stream_mut(strm) {
-        Some(stream) => {
-            zlib_rs::inflate::end(stream);
-            ReturnCode::Ok as _
-        }
-        None => ReturnCode::StreamError as _,
-    }
+    let Some(stream) = strm.cast::<MaybeUninit<z_stream>>().as_mut() else {
+        return ReturnCode::StreamError as _;
+    };
+    zlib_rs::inflate::end(stream) as _
 }
 
 /// Initializes the state for decompression
@@ -706,9 +703,22 @@ pub unsafe extern "C" fn inflateBackInit_(
         return ReturnCode::VersionError as _;
     }
 
-    let Some(strm) = (unsafe { strm.as_mut() }) else {
+    if strm.is_null() {
         return ReturnCode::StreamError as _;
-    };
+    }
+
+    // The stream may only be partially initialized since we only require
+    // the `zalloc`, `zfree` and `opaque` fields to be initialized
+    // Therefore we construct a new, fully initialized stream and assign
+    // back all the fields that we initialize to the original stream
+    let mut stream = z_stream::default();
+
+    // SAFETY: the caller guarantees these fields are initialized
+    unsafe {
+        stream.zalloc = *core::ptr::addr_of!((*strm).zalloc);
+        stream.zfree = *core::ptr::addr_of!((*strm).zfree);
+        stream.opaque = *core::ptr::addr_of!((*strm).opaque);
+    }
 
     if window.is_null() {
         return ReturnCode::StreamError as _;
@@ -726,7 +736,23 @@ pub unsafe extern "C" fn inflateBackInit_(
     // so the `infback` function uses `Window::buffer_size` instead of `Window::size`.
     let window = unsafe { zlib_rs::inflate::Window::from_raw_parts(window, 1usize << windowBits) };
 
-    zlib_rs::inflate::back_init(strm, config, window) as _
+    let result = zlib_rs::inflate::back_init(&mut stream, config, window) as _;
+
+    // Assign back all the now-initialized fields from `stream` to the
+    // user-provided stream, which may only be partially initialized
+    unsafe {
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).zalloc), stream.zalloc);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).zfree), stream.zfree);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).opaque), stream.opaque);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).total_in), stream.total_in);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).total_out), stream.total_out);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).adler), stream.adler);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).msg), stream.msg);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).state), stream.state);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).data_type), stream.data_type);
+    }
+
+    result
 }
 
 /// Decompresses as much data as possible, and stops when the input buffer becomes empty or the output buffer becomes full.
@@ -776,13 +802,15 @@ pub unsafe extern "C" fn inflateBack(
 ///
 /// * Either
 ///     - `strm` is `NULL`
-///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`inflateBackInit_`]
+///     - `strm` was initialized with [`inflateBackInit_`]
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateBackEnd))]
 pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
-    let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
+    let Some(stream) = strm.cast::<MaybeUninit<z_stream>>().as_mut() else {
         return ReturnCode::StreamError as _;
     };
 
+    // SAFETY: `stream` is not null and the caller promised that `zalloc`,
+    // `zfree`, `opaque` and `state` were initialized by `inflateBackInit_`
     zlib_rs::inflate::back_end(stream);
 
     ReturnCode::Ok as _

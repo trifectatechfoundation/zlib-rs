@@ -235,7 +235,8 @@ impl Inflate {
 
 impl Drop for Inflate {
     fn drop(&mut self) {
-        let _ = crate::inflate::end(self.stream());
+        // SAFETY: We don't write uninit into `self.stream()` or any of its fields
+        let _ = crate::inflate::end(unsafe { self.stream().as_partially_init().as_maybe_uninit() });
     }
 }
 
