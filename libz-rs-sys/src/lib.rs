@@ -992,15 +992,44 @@ pub unsafe extern "C" fn inflateInit2_(
 ///     - `zfree`
 ///     - `opaque`
 unsafe extern "C" fn inflateInit2(strm: z_streamp, windowBits: c_int) -> c_int {
-    let Some(strm) = (unsafe { strm.as_mut() }) else {
+    if strm.is_null() {
         return ReturnCode::StreamError as _;
-    };
+    }
+
+    // The stream may only be partially initialized since we only require
+    // the `zalloc`, `zfree` and `opaque` fields to be initialized
+    // Therefore we construct a new, fully initialized stream and assign
+    // back all the fields that we initialize to the original stream
+    let mut stream = z_stream::default();
+
+    // SAFETY: the caller guarantees these fields are initialized
+    unsafe {
+        stream.zalloc = *core::ptr::addr_of!((*strm).zalloc);
+        stream.zfree = *core::ptr::addr_of!((*strm).zfree);
+        stream.opaque = *core::ptr::addr_of!((*strm).opaque);
+    }
 
     let config = InflateConfig {
         window_bits: windowBits,
     };
 
-    zlib_rs::inflate::init(strm, config) as _
+    let result = zlib_rs::inflate::init(&mut stream, config) as _;
+
+    // Assign back all the now-initialized fields from `stream` to the
+    // user-provided stream, which may only be partially initialized
+    unsafe {
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).zalloc), stream.zalloc);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).zfree), stream.zfree);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).opaque), stream.opaque);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).total_in), stream.total_in);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).total_out), stream.total_out);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).adler), stream.adler);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).msg), stream.msg);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).state), stream.state);
+        core::ptr::write(core::ptr::addr_of_mut!((*strm).data_type), stream.data_type);
+    }
+
+    result
 }
 
 /// Inserts bits in the inflate input stream.
