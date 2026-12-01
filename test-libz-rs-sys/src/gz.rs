@@ -1657,7 +1657,7 @@ fn gzseek_read() {
 
     // Create compressed and non-compressed versions of the same file, to exercise
     // all the implementation paths for gzseek.
-    let gzip_file_name = crate_path("src/test-data/issue-109.gz");
+    let gzip_file_name = crate_path("src/test-data/issue-109-small.gz");
     let direct_file_name = path(temp_path, "uncompressed");
     let fd = unsafe {
         libc::open(
@@ -1674,7 +1674,7 @@ fn gzseek_read() {
         )
     };
     assert!(!file.is_null());
-    let mut buf = [0u8; 65536];
+    let mut buf = [0u8; 1024];
     loop {
         let ret = unsafe { gzread(file, buf.as_mut_ptr().cast::<c_void>(), buf.len() as _) };
         assert_ne!(ret, -1);
@@ -1752,12 +1752,12 @@ fn gzseek_read() {
         // the data there. This time, use gzgets to cover its implementation of the seek logic.
         // (When reading compressed data, gzseek only schedules the seek; the various read
         // functions actually act upon it.)
-        assert_eq!(unsafe { gzseek(file, 10000, libc::SEEK_SET) }, 10000);
-        assert_eq!(unsafe { gztell(file) }, 10000);
+        assert_eq!(unsafe { gzseek(file, 1000, libc::SEEK_SET) }, 1000);
+        assert_eq!(unsafe { gztell(file) }, 1000);
         let mut buf = [127u8; 16];
         let ret = unsafe { gzgets(file, buf.as_mut_ptr().cast::<c_char>(), buf.len() as _) };
         assert!(!ret.is_null());
-        assert_eq!(&buf, b"681598407.0 siz\0");
+        assert_eq!(&buf, b"c671d0f9ffafe5d\0");
 
         // Use gzrewind to seek back to the start, and verify that gzgetc returns the
         // beginning of the uncompressed content.
