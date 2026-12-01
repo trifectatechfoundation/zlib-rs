@@ -42,6 +42,50 @@ fn edge_cases() {
 }
 
 #[test]
+fn infback_init_uninitialized() {
+    use libz_rs_sys::*;
+
+    unsafe {
+        let mut strm = MaybeUninit::<z_stream>::uninit();
+
+        core::ptr::write(core::ptr::addr_of_mut!((*strm.as_mut_ptr()).avail_in), 0);
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*strm.as_mut_ptr()).next_in),
+            core::ptr::null(),
+        );
+
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*strm.as_mut_ptr()).zalloc).cast(),
+            zlib_rs::allocate::C.zalloc,
+        );
+
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*strm.as_mut_ptr()).zfree).cast(),
+            zlib_rs::allocate::C.zfree,
+        );
+
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*strm.as_mut_ptr()).opaque),
+            core::ptr::null_mut(),
+        );
+
+        let mut window = [0; 1024];
+
+        let err = inflateBackInit_(
+            strm.as_mut_ptr(),
+            10,
+            window.as_mut_ptr(),
+            zlibVersion(),
+            core::mem::size_of::<z_stream>() as _,
+        );
+        assert_eq!(err, Z_OK);
+
+        let err = inflateEnd(strm.as_mut_ptr());
+        assert_eq!(err, Z_OK);
+    }
+}
+
+#[test]
 fn blow_up_the_stack_1() {
     const INPUT: &[u8] = include_bytes!("test-data/blow_up_the_stack_1.gz");
     entry(INPUT);

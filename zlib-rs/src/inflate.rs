@@ -55,6 +55,27 @@ pub struct InflateStream<'a> {
 unsafe impl Sync for InflateStream<'_> {}
 unsafe impl Send for InflateStream<'_> {}
 
+// SAFETY: This struct must have the same layout as [`z_stream`], so that casts and transmutations
+// between the two can work without UB.
+#[repr(C)]
+pub struct InflateStreamPartiallyInit<'a> {
+    pub(crate) next_in: MaybeUninit<*mut crate::c_api::Bytef>,
+    pub(crate) avail_in: MaybeUninit<crate::c_api::uInt>,
+    pub(crate) total_in: crate::c_api::z_size,
+    pub(crate) next_out: MaybeUninit<*mut crate::c_api::Bytef>,
+    pub(crate) avail_out: MaybeUninit<crate::c_api::uInt>,
+    pub(crate) total_out: crate::c_api::z_size,
+    pub(crate) msg: *mut c_char,
+    pub(crate) state: &'a mut State<'a>,
+    pub(crate) alloc: Allocator<'a>,
+    pub(crate) data_type: c_int,
+    pub(crate) adler: crate::c_api::z_checksum,
+    pub(crate) reserved: MaybeUninit<crate::c_api::uLong>,
+}
+
+unsafe impl Sync for InflateStreamPartiallyInit<'_> {}
+unsafe impl Send for InflateStreamPartiallyInit<'_> {}
+
 #[cfg(feature = "__internal-test")]
 #[doc(hidden)]
 pub const INFLATE_STATE_SIZE: usize = core::mem::size_of::<crate::inflate::State>();
@@ -105,7 +126,7 @@ impl<'a> InflateStream<'a> {
         }
 
         // Safety: InflateStream has an equivalent layout as z_stream
-        unsafe { strm.cast::<InflateStream>().as_ref() }
+        unsafe { strm.cast::<Self>().as_ref() }
     }
 
     /// # Safety
@@ -132,12 +153,15 @@ impl<'a> InflateStream<'a> {
         }
 
         // Safety: InflateStream has an equivalent layout as z_stream
-        unsafe { strm.cast::<InflateStream>().as_mut() }
+        unsafe { strm.cast::<Self>().as_mut() }
     }
 
-    fn as_z_stream_mut(&mut self) -> &mut z_stream {
-        // safety: a valid &mut InflateStream is also a valid &mut z_stream
-        unsafe { &mut *(self as *mut _ as *mut z_stream) }
+    /// # Safety
+    ///
+    /// Writing uninit into any of the fields of the stream is forbidden.
+    pub(crate) unsafe fn as_partially_init(&mut self) -> &mut InflateStreamPartiallyInit<'_> {
+        // SAFETY: a valid &mut InflateStream is also a valid &mut InflateStreamPartiallyInit
+        unsafe { &mut *(self as *mut Self as *mut InflateStreamPartiallyInit) }
     }
 
     pub fn new(config: InflateConfig) -> Self {
@@ -148,6 +172,93 @@ impl<'a> InflateStream<'a> {
 
         unsafe { core::mem::transmute(inner) }
     }
+}
+
+impl<'a> InflateStreamPartiallyInit<'a> {
+    // z_stream and InflateStreamPartiallyInit must have the same layout. Do our best to check if this is true.
+    // (imperfect check, but should catch most mistakes.)
+    const _S: () = assert!(core::mem::size_of::<z_stream>() == core::mem::size_of::<Self>());
+    const _A: () = assert!(core::mem::align_of::<z_stream>() == core::mem::align_of::<Self>());
+
+    /// # Safety
+    ///
+    /// Behavior is undefined if any of the following conditions are violated:
+    ///
+    /// - if not `NULL`, `strm` must have been initialized using [`init`] or similar
+    #[inline(always)]
+    pub unsafe fn from_stream_mut(strm: *mut z_stream) -> Option<&'a mut Self> {
+        if strm.is_null() {
+            return None;
+        }
+
+        unsafe {
+            // SAFETY: zalloc, zfree and state are required to be initialized
+            (*core::ptr::addr_of!((*strm).zalloc))?;
+            (*core::ptr::addr_of!((*strm).zfree))?;
+            if (*core::ptr::addr_of!((*strm).state)).is_null() {
+                return None;
+            }
+
+            // SAFETY: the layout of InflateStreamPartiallyInit is equivalent to z_stream
+            strm.cast::<Self>().as_mut()
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Behavior is undefined if any of the following conditions are violated:
+    ///
+    /// - if not `NULL`, `strm` has been initialized using [`init`] or similar
+    #[inline(always)]
+    pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
+        if strm.is_null() {
+            return None;
+        }
+
+        unsafe {
+            // SAFETY: zalloc, zfree and state are required to be initialized
+            (*core::ptr::addr_of!((*strm).zalloc))?;
+            (*core::ptr::addr_of!((*strm).zfree))?;
+            if (*core::ptr::addr_of!((*strm).state)).is_null() {
+                return None;
+            }
+
+            // SAFETY: the layout of InflateStreamPartiallyInit is equivalent to z_stream
+            strm.cast::<Self>().as_ref()
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Writing uninit into the [`z_stream`] is forbidden.
+    #[inline(always)]
+    pub unsafe fn as_maybe_uninit(&mut self) -> &mut MaybeUninit<z_stream> {
+        // SAFETY: InflateStreamPartiallyInit has the same layout as z_stream
+        unsafe { &mut *(self as *mut Self as *mut z_stream as *mut MaybeUninit<z_stream>) }
+    }
+}
+
+/// # Safety
+///
+/// `allocation_start` must point to a valid allocation on `alloc` of
+/// `total_allocation_size` bytes, which are pointed to by the `state` of the
+/// `stream`.
+unsafe fn clear_stream_state(
+    allocation_start: *mut u8,
+    total_allocation_size: usize,
+    alloc: Allocator,
+    stream: &mut MaybeUninit<z_stream>,
+) {
+    // Overwrite the state with a null pointer
+    unsafe {
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*(stream.as_mut_ptr())).state),
+            core::ptr::null_mut(),
+        )
+    };
+
+    // Deallocate the old state
+    unsafe { alloc.deallocate(allocation_start, total_allocation_size) };
 }
 
 const MAX_BITS: u8 = 15; // maximum number of bits in a code
@@ -266,7 +377,8 @@ pub fn uncompress2<'a>(
 
     let avail_out = stream.avail_out;
 
-    end(stream);
+    // SAFETY: We're not writing uninit into the stream or any of its fields
+    end(unsafe { stream.as_partially_init().as_maybe_uninit() });
 
     let ret = match err {
         ReturnCode::StreamEnd => ReturnCode::Ok,
@@ -2302,7 +2414,8 @@ pub fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
         let ret = reset_with_config(stream, config);
 
         if ret != ReturnCode::Ok {
-            end(stream);
+            // SAFETY: We're not writing uninit into stream or any of its fields
+            end(unsafe { stream.as_partially_init().as_maybe_uninit() });
         }
 
         ret
@@ -2672,20 +2785,47 @@ pub fn set_dictionary(stream: &mut InflateStream, dictionary: &[u8]) -> ReturnCo
     ReturnCode::Ok
 }
 
-pub fn end<'a>(stream: &'a mut InflateStream<'_>) -> &'a mut z_stream {
-    let alloc = stream.alloc;
-    let allocation_start = stream.state.allocation_start;
-    let total_allocation_size = stream.state.total_allocation_size;
+pub fn end(stream: &mut MaybeUninit<z_stream>) -> ReturnCode {
+    // SAFETY: The allocator part of the z_stream must be initialized
+    if (unsafe { *core::ptr::addr_of!((*stream.as_mut_ptr()).zalloc) }).is_none() {
+        return ReturnCode::StreamError;
+    }
+    if (unsafe { *core::ptr::addr_of!((*stream.as_mut_ptr()).zfree) }).is_none() {
+        return ReturnCode::StreamError;
+    }
+    // SAFETY: The state part of the z_stream must be initialized
+    if (unsafe { *core::ptr::addr_of!((*stream.as_mut_ptr()).state) }).is_null() {
+        return ReturnCode::StreamError;
+    }
 
-    let mut window = Window::empty();
-    core::mem::swap(&mut window, &mut stream.state.window);
+    // SAFETY: InflateStream and z_stream have the same layout
+    let alloc =
+        unsafe { *core::ptr::addr_of!((*(stream.as_mut_ptr() as *mut InflateStream)).alloc) };
 
-    let stream = stream.as_z_stream_mut();
-    let _ = core::mem::replace(&mut stream.state, core::ptr::null_mut());
+    let (allocation_start, total_allocation_size) = {
+        // SAFETY: The state field of the z_stream must be initialized and hence points to a valid state.
+        // We have checked that it is not null.
+        // InflateStream and z_stream have the same layout
+        let State {
+            allocation_start,
+            total_allocation_size,
+            window,
+            ..
+        } = unsafe {
+            &mut *core::ptr::addr_of_mut!((*(stream.as_mut_ptr() as *mut InflateStream)).state)
+        };
 
-    unsafe { alloc.deallocate(allocation_start, total_allocation_size) };
+        let mut empty_window = Window::empty();
+        core::mem::swap(&mut empty_window, window);
 
-    stream
+        (*allocation_start, *total_allocation_size)
+    };
+
+    // SAFETY: We are passing a valid allocation on `alloc`, which is pointed
+    // to by the `state` of the `stream`.
+    unsafe { clear_stream_state(allocation_start, total_allocation_size, alloc, stream) };
+
+    ReturnCode::Ok
 }
 
 /// # Safety
@@ -2794,6 +2934,6 @@ mod tests {
             start.wrapping_add(ORIGINAL.len()) as crate::c_api::z_size
         );
 
-        end(stream);
+        end(unsafe { stream.as_partially_init().as_maybe_uninit() });
     }
 }

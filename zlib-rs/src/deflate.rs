@@ -4133,7 +4133,7 @@ mod test {
                 ReturnCode::StreamEnd
             );
 
-            crate::inflate::end(stream);
+            crate::inflate::end(unsafe { stream.as_partially_init().as_maybe_uninit() });
 
             assert!(!header.comment.is_null());
             assert_eq!(
