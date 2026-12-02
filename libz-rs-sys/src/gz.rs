@@ -1227,17 +1227,16 @@ unsafe fn gz_look(state: &mut GzState) -> Result<(), ()> {
     // Allocate buffers if needed.
     if state.input.is_null() {
         let capacity = state.in_capacity();
-        state.in_size = capacity;
         let Some(input) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
             // Safety: The caller confirmed the validity of state.
             unsafe { gz_error(state, Some((Z_MEM_ERROR, "out of memory"))) };
             return Err(());
         };
         state.input = input.as_ptr();
+        state.in_size = capacity;
 
         if state.output.is_null() {
             let capacity = state.out_capacity();
-            state.out_size = capacity;
             let Some(output) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
                 // Safety: The caller confirmed the validity of state, and free_buffers checks
                 // for null input and output pointers internally.
@@ -1247,6 +1246,7 @@ unsafe fn gz_look(state: &mut GzState) -> Result<(), ()> {
                 return Err(());
             };
             state.output = output.as_ptr();
+            state.out_size = capacity;
         }
 
         // Allocate memory for inflate.
@@ -2262,7 +2262,9 @@ pub unsafe extern "C" fn gzungetc(c: c_int, file: gzFile) -> c_int {
     // In case this was just opened, set up the input buffer.
     if state.how == How::Look && state.have == 0 {
         // We have verified that `state` is valid.
-        let _ = unsafe { gz_look(state) };
+        if unsafe { gz_look(state) }.is_err() {
+            return -1;
+        }
     }
 
     // Process a skip request.
@@ -2275,10 +2277,13 @@ pub unsafe extern "C" fn gzungetc(c: c_int, file: gzFile) -> c_int {
 
     // If output buffer empty, put byte at end (allows more pushing).
     if state.have == 0 {
+        if state.output.is_null() || state.out_size == 0 {
+            return -1;
+        }
         state.have = 1;
-        // Safety: because `state.have` is nonzero, the `state.output` buffer has been
-        // allocated. And because the buffer's size is `state.out_size`, a pointer to
-        // `output + out_size - 1` points within the buffer.
+        // Safety: we verified above that `state.output` is non-null and `state.out_size`
+        // is nonzero, so `output + out_size - 1` points within the allocated `state.output`
+        // buffer.
         state.next = unsafe { state.output.add(state.out_size - 1) };
         // Safety: from the addition above, `state.next` currently points within the
         // `state.output` buffer.
@@ -3344,5 +3349,55 @@ mod tests {
         assert_eq!(unsafe { gzbuffer(file, 1024) }, -1);
         assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().want }, 8);
         assert_eq!(unsafe { gzclose(file) }, Z_OK);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "lseek is not implemented"
+    )]
+    fn test_gzungetc_init_failure() {
+        unsafe extern "C" fn fail_zalloc(_: *mut c_void, _: c_uint, _: c_uint) -> *mut c_void {
+            ptr::null_mut()
+        }
+
+        // Fail inflateInit2_ inside gz_look when gzungetc is called before any read.
+        let file = unsafe {
+            gzopen(
+                CString::new(crate_path("src/test-data/example.txt"))
+                    .unwrap()
+                    .as_ptr(),
+                CString::new("r").unwrap().as_ptr(),
+            )
+        };
+        assert!(!file.is_null());
+        unsafe { file.cast::<GzState>().as_mut().unwrap().stream.zalloc = Some(fail_zalloc) };
+
+        assert_eq!(unsafe { gzungetc(b'x' as c_int, file) }, -1);
+        let state = unsafe { file.cast::<GzState>().as_ref().unwrap() };
+        assert_eq!(state.have, 0);
+        assert!(state.input.is_null());
+        assert_eq!(state.in_size, 0);
+        assert!(state.output.is_null());
+        assert_eq!(state.out_size, 0);
+        assert_eq!(state.err, Z_MEM_ERROR);
+        assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+        // Fail gz_avail inside gz_look due to an invalid file descriptor.
+        let file = unsafe { gzdopen(-2, c!(b"r\0")) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzungetc(b'x' as c_int, file) }, -1);
+        let state = unsafe { file.cast::<GzState>().as_ref().unwrap() };
+        assert_eq!(state.have, 0);
+        assert_eq!(state.err, Z_ERRNO);
+        assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+
+        // Defensive check: empty-buffer pushback must reject an unallocated output buffer.
+        let file = unsafe { gzdopen(-2, c!(b"r\0")) };
+        assert!(!file.is_null());
+        unsafe { file.cast::<GzState>().as_mut().unwrap().how = How::Copy };
+        assert_eq!(unsafe { gzungetc(b'x' as c_int, file) }, -1);
+        assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().have }, 0);
+        assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
     }
 }

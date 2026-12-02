@@ -1242,8 +1242,13 @@ fn gzungetc_error() {
     // gzungetc on a null file handle should return -1.
     assert_eq!(unsafe { gzungetc('*' as c_int, ptr::null_mut()) }, -1);
 
-    // gzgetc on a write-only file handle should return -1.
+    // gzungetc on a write-only file handle should return -1.
     let file = unsafe { gzdopen(-2, CString::new("w").unwrap().as_ptr()) };
+    assert_eq!(unsafe { gzungetc('*' as c_int, file) }, -1);
+    assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+
+    // gzungetc on an invalid read file descriptor should return -1.
+    let file = unsafe { gzdopen(-2, CString::new("r").unwrap().as_ptr()) };
     assert_eq!(unsafe { gzungetc('*' as c_int, file) }, -1);
     assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
 
