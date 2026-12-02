@@ -7,7 +7,7 @@ use crate::inflate::bitreader::BitReader;
 use crate::inflate::inftrees::{inflate_table, CodeType, InflateTable};
 use crate::inflate::{
     Codes, Flags, InflateAllocOffsets, InflateConfig, InflateStream, Mode, State, Table, Window,
-    INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, INFLATE_STRICT, MAX_BITS, MAX_DIST_EXTRA_BITS,
+    INFLATE_FAST_MIN_HAVE, INFLATE_FAST_MIN_LEFT, MAX_BITS, MAX_DIST_EXTRA_BITS,
 };
 use crate::traceln;
 use crate::{c_api::z_stream, inflate::writer::Writer, ReturnCode};
@@ -469,10 +469,6 @@ pub unsafe fn back(
                         )
                     };
 
-                    if state.window.have() < state.window.buffer_size() {
-                        unsafe { state.window.set_have(state.window.buffer_size() - left) };
-                    }
-
                     unsafe { inflate_fast_back(state) };
 
                     hold = state.bit_reader.hold();
@@ -614,14 +610,13 @@ pub unsafe fn back(
                     dropbits!(extra as u8);
                 }
 
-                if INFLATE_STRICT
-                    && state.offset
-                        > state.window.buffer_size()
-                            - (if state.window.have() < state.window.buffer_size() {
-                                left
-                            } else {
-                                0
-                            })
+                if state.offset
+                    > state.window.buffer_size()
+                        - (if state.window.have() < state.window.buffer_size() {
+                            left
+                        } else {
+                            0
+                        })
                 {
                     state.mode = Mode::Bad;
                     state.bad("invalid distance too far back\0");
@@ -742,6 +737,8 @@ unsafe fn inflate_fast_back(state: &mut State) {
     let extra_safe = false;
 
     let window_size = state.window.buffer_size();
+    debug_assert!(state.window.have() == 0 || state.window.have() == window_size);
+    debug_assert_eq!(state.window.next(), 0);
 
     let mut bad = None;
 
@@ -836,27 +833,19 @@ unsafe fn inflate_fast_back(state: &mut State) {
                         let op = op & MAX_BITS;
                         let dist = here.val + bit_reader.bits(op as usize) as u16;
 
-                        if INFLATE_STRICT && dist as usize > state.dmax {
-                            bad = Some("invalid distance too far back\0");
-                            state.mode = Mode::Bad;
-                            break 'outer;
-                        }
-
                         bit_reader.drop_bits(op);
 
                         // max distance in output
                         let written = writer.len();
 
                         if dist as usize > written {
-                            // copy fropm the window
-                            if (dist as usize - written) > state.window.have() {
-                                if state.flags.contains(Flags::SANE) {
-                                    bad = Some("invalid distance too far back\0");
-                                    state.mode = Mode::Bad;
-                                    break 'outer;
-                                }
-
-                                panic!("INFLATE_ALLOW_INVALID_DISTANCE_TOOFAR_ARRR")
+                            // In `inflateBack`, the output buffer IS the sliding window, so
+                            // `writer` already covers `[0..written]` and `state.window.have()` is
+                            // `0` before the first wrap and `window_size` afterwards.
+                            if dist as usize > state.window.have() {
+                                bad = Some("invalid distance too far back\0");
+                                state.mode = Mode::Bad;
+                                break 'outer;
                             }
 
                             let mut op = dist as usize - written;
