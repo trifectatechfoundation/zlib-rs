@@ -195,13 +195,97 @@ unsafe extern "C" fn zfree_fail(_: *mut c_void, _: *mut c_void) {
     // do nothing
 }
 
+/// Custom allocator callbacks used by low-level stream operations.
+///
+/// The internal fields are private so that safe code cannot construct an allocator with
+/// mismatched or invalid callbacks. Use `RUST`, `C`, or [`Allocator::from_raw`].
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0451
+use core::ffi::{c_uint, c_void};
+use core::marker::PhantomData;
+
+unsafe extern "C" fn alloc(_: *mut c_void, _: c_uint, _: c_uint) -> *mut c_void {
+    core::ptr::null_mut()
+}
+unsafe extern "C" fn free(_: *mut c_void, _: *mut c_void) {}
+
+let _ = zlib_rs::allocate::Allocator {
+    zalloc: alloc,
+    zfree: free,
+    opaque: core::ptr::null_mut(),
+    _marker: PhantomData,
+};
+```
+"#
+)]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Allocator<'a> {
-    pub zalloc: crate::c_api::alloc_func,
-    pub zfree: crate::c_api::free_func,
-    pub opaque: crate::c_api::voidpf,
-    pub _marker: PhantomData<&'a ()>,
+    pub(crate) zalloc: crate::c_api::alloc_func,
+    pub(crate) zfree: crate::c_api::free_func,
+    pub(crate) opaque: crate::c_api::voidpf,
+    pub(crate) _marker: PhantomData<&'a ()>,
+}
+
+impl<'a> Allocator<'a> {
+    /// Constructs a custom [`Allocator`] from raw C-style allocation callbacks.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee:
+    ///
+    /// - `zalloc(opaque, items, size)` returns either `NULL` or a pointer to a newly allocated
+    ///   writable memory region of at least `items * size` bytes that remains valid until freed
+    ///   by `zfree(opaque, ptr)`.
+    /// - `zfree(opaque, ptr)` accepts `NULL` (as a no-op) or any pointer previously returned by
+    ///   `zalloc(opaque, ..)` and frees that allocation.
+    /// - `zalloc` and `zfree` must form a matching pair; in particular, if `zalloc` is
+    ///   `RUST.zalloc()`, then `zfree` must be `RUST.zfree()` (and vice versa).
+    /// - `opaque` must remain valid for any calls made to `zalloc` and `zfree` for the
+    ///   lifetime `'a`.
+    /// - If `'a` is `'static`, `zalloc`, `zfree`, and `opaque` must be safe to use concurrently
+    ///   from multiple threads (because `Allocator<'static>` implements `Sync`).
+    #[cfg_attr(
+        feature = "__internal-api",
+        doc = r#"
+```compile_fail,E0133
+use core::ffi::{c_uint, c_void};
+
+unsafe extern "C" fn alloc(_: *mut c_void, _: c_uint, _: c_uint) -> *mut c_void {
+    core::ptr::null_mut()
+}
+unsafe extern "C" fn free(_: *mut c_void, _: *mut c_void) {}
+
+let _ = zlib_rs::allocate::Allocator::from_raw(alloc, free, core::ptr::null_mut());
+```
+"#
+    )]
+    pub const unsafe fn from_raw(
+        zalloc: crate::c_api::alloc_func,
+        zfree: crate::c_api::free_func,
+        opaque: crate::c_api::voidpf,
+    ) -> Self {
+        Self {
+            zalloc,
+            zfree,
+            opaque,
+            _marker: PhantomData,
+        }
+    }
+
+    pub const fn zalloc(&self) -> crate::c_api::alloc_func {
+        self.zalloc
+    }
+
+    pub const fn zfree(&self) -> crate::c_api::free_func {
+        self.zfree
+    }
+
+    pub const fn opaque(&self) -> crate::c_api::voidpf {
+        self.opaque
+    }
 }
 
 unsafe impl Sync for Allocator<'static> {}
@@ -602,5 +686,20 @@ mod tests {
             return;
         };
         assert!(allocator.allocate_slice_raw::<u8>(len).is_none());
+    }
+
+    #[test]
+    fn from_raw_allocator_roundtrip() {
+        let mut storage = [0u8; 256];
+        let _guard = MUTEX.lock().unwrap();
+        PTR.store(storage.as_mut_ptr().cast(), Ordering::Relaxed);
+
+        let allocator =
+            unsafe { Allocator::from_raw(unaligned_alloc, unaligned_free, ptr::null_mut()) };
+        assert!(allocator.opaque().is_null());
+
+        let ptr = allocator.allocate_raw::<u64>().unwrap().as_ptr();
+        assert_eq!(ptr as usize % core::mem::align_of::<u64>(), 0);
+        unsafe { allocator.deallocate(ptr, 1) };
     }
 }

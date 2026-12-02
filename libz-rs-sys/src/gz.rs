@@ -288,9 +288,9 @@ unsafe fn gzopen_help(source: Source, mode: *const c_char) -> gzFile {
     state.direct = false;
 
     state.stream = z_stream::default();
-    state.stream.zalloc = Some(ALLOCATOR.zalloc);
-    state.stream.zfree = Some(ALLOCATOR.zfree);
-    state.stream.opaque = ALLOCATOR.opaque;
+    state.stream.zalloc = Some(ALLOCATOR.zalloc());
+    state.stream.zfree = Some(ALLOCATOR.zfree());
+    state.stream.opaque = ALLOCATOR.opaque();
 
     let mode = unsafe { CStr::from_ptr(mode) };
     let Ok((exclusive, cloexec)) = state.configure(mode.to_bytes()) else {
@@ -1777,9 +1777,9 @@ fn gz_init(state: &mut GzState) -> Result<(), ()> {
         state.output = output.as_ptr();
 
         // Allocate deflate memory, set up for gzip compression.
-        state.stream.zalloc = Some(ALLOCATOR.zalloc);
-        state.stream.zfree = Some(ALLOCATOR.zfree);
-        state.stream.opaque = ALLOCATOR.opaque;
+        state.stream.zalloc = Some(ALLOCATOR.zalloc());
+        state.stream.zfree = Some(ALLOCATOR.zfree());
+        state.stream.opaque = ALLOCATOR.opaque();
         const DEF_MEM_LEVEL: c_int = 8;
         if unsafe {
             deflateInit2_(

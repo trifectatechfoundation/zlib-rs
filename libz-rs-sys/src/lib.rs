@@ -660,13 +660,10 @@ pub unsafe extern "C" fn inflate(strm: *mut z_stream, flush: i32) -> i32 {
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`inflateInit_`] or similar
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateEnd))]
 pub unsafe extern "C" fn inflateEnd(strm: *mut z_stream) -> i32 {
-    match InflateStream::from_stream_mut(strm) {
-        Some(stream) => {
-            zlib_rs::inflate::end(stream);
-            ReturnCode::Ok as _
-        }
-        None => ReturnCode::StreamError as _,
-    }
+    let Some(stream) = strm.cast::<MaybeUninit<z_stream>>().as_mut() else {
+        return ReturnCode::StreamError as _;
+    };
+    zlib_rs::inflate::end(stream) as _
 }
 
 /// Initializes the state for decompression
@@ -779,13 +776,11 @@ pub unsafe extern "C" fn inflateBack(
 ///     - `strm` satisfies the requirements of `&mut *strm` and was initialized with [`inflateBackInit_`]
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(inflateBackEnd))]
 pub unsafe extern "C" fn inflateBackEnd(strm: z_streamp) -> c_int {
-    let Some(stream) = (unsafe { InflateStream::from_stream_mut(strm) }) else {
+    let Some(stream) = (unsafe { strm.cast::<MaybeUninit<z_stream>>().as_mut() }) else {
         return ReturnCode::StreamError as _;
     };
 
-    zlib_rs::inflate::back_end(stream);
-
-    ReturnCode::Ok as _
+    zlib_rs::inflate::back_end(stream) as _
 }
 
 /// Sets the destination stream as a complete copy of the source stream.

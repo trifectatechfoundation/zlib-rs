@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 
 use crate::allocate::Allocator;
 use crate::c_api::{in_func, internal_state, out_func};
@@ -13,8 +13,34 @@ use crate::traceln;
 use crate::{c_api::z_stream, inflate::writer::Writer, ReturnCode};
 use crate::{MAX_WBITS, MIN_WBITS};
 
-/// Initialize the stream in an inflate state
-pub fn back_init(stream: &mut z_stream, config: InflateConfig, window: Window) -> ReturnCode {
+/// Initialize the stream in an inflateBack state.
+///
+/// # Safety
+///
+/// The caller must guarantee:
+///
+/// - If both `stream.zalloc` and `stream.zfree` are `Some`, those callbacks and `stream.opaque`
+///   must satisfy the safety contract of [`Allocator::from_raw`].
+/// - The memory backing `window` must remain valid and exclusively accessible to this stream
+///   until [`back_end`] is called.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0133
+let mut stream = zlib_rs::c_api::z_stream::default();
+let _ = zlib_rs::inflate::back_init(
+    &mut stream,
+    zlib_rs::InflateConfig::default(),
+    zlib_rs::inflate::Window::empty(),
+);
+```
+"#
+)]
+pub unsafe fn back_init(
+    stream: &mut z_stream,
+    config: InflateConfig,
+    window: Window,
+) -> ReturnCode {
     assert_eq!(1 << config.window_bits, window.buffer_size());
 
     if !(MIN_WBITS..=MAX_WBITS).contains(&config.window_bits) {
@@ -45,11 +71,14 @@ pub fn back_init(stream: &mut z_stream, config: InflateConfig, window: Window) -
     // TODO this can change depending on the used/supported SIMD instructions
     state.chunksize = 32;
 
-    let alloc = Allocator {
-        zalloc: stream.zalloc.unwrap(),
-        zfree: stream.zfree.unwrap(),
-        opaque: stream.opaque,
-        _marker: PhantomData,
+    // SAFETY: The caller guarantees custom allocator callbacks satisfy `Allocator::from_raw`,
+    // or a valid default allocator was configured above.
+    let alloc = unsafe {
+        Allocator::from_raw(
+            stream.zalloc.unwrap(),
+            stream.zfree.unwrap(),
+            stream.opaque,
+        )
     };
     let allocs = InflateAllocOffsets::new();
 
@@ -956,8 +985,44 @@ unsafe fn inflate_fast_back(state: &mut State) {
     }
 }
 
-pub fn back_end<'a>(strm: &'a mut InflateStream<'a>) {
-    // With infback the window is user-supplied, so we mustn't try to free it.
-    let _ = core::mem::replace(&mut strm.state.window, Window::empty());
-    crate::inflate::end(strm);
+/// Deallocates the inflateBack state for this stream and sets `state` to null.
+///
+/// The user-supplied window buffer is not freed.
+///
+/// # Safety
+///
+/// The caller must guarantee:
+///
+/// - The `zalloc`, `zfree`, and `state` fields of `stream` are initialized.
+/// - If `state` is non-null, `stream` was initialized with [`back_init`] and has not yet been
+///   ended, and `zalloc`, `zfree`, and `opaque` are initialized and match the allocator used to
+///   initialize `state`.
+/// - No [`InflateStream`] reference derived from `stream` may remain live or be used after
+///   calling `back_end`.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0133
+use core::mem::MaybeUninit;
+
+let mut stream = MaybeUninit::<zlib_rs::c_api::z_stream>::uninit();
+let _ = zlib_rs::inflate::back_end(&mut stream);
+```
+
+An `&mut InflateStream` cannot be passed to `back_end`, preventing a live `InflateStream` from
+retaining a null `&mut State`:
+
+```compile_fail,E0308
+fn destroy(stream: &mut zlib_rs::inflate::InflateStream<'_>) {
+    unsafe {
+        let _ = zlib_rs::inflate::back_end(stream);
+    }
+}
+```
+"#
+)]
+pub unsafe fn back_end(stream: &mut MaybeUninit<z_stream>) -> ReturnCode {
+    // With infback the window is user-supplied; `inflate::end` swaps it out with an empty
+    // window without freeing it, then frees only the state allocation.
+    unsafe { crate::inflate::end(stream) }
 }

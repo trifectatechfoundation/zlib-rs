@@ -2,7 +2,6 @@
 #![allow(clippy::missing_safety_doc)] // obviously needs to be fixed long-term
 
 use core::ffi::{c_char, c_int, c_long, c_ulong};
-use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::ControlFlow;
 
@@ -36,6 +35,18 @@ const INFLATE_STRICT: bool = false;
 
 // SAFETY: This struct must have the same layout as [`z_stream`], so that casts and transmutations
 // between the two can work without UB.
+/// Borrowed view of an initialized inflate [`z_stream`].
+///
+/// Construct via [`InflateStream::from_stream_ref`] or [`InflateStream::from_stream_mut`];
+/// safe Rust callers seeking an owning decompressor should use [`crate::Inflate`].
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0599
+let _ = zlib_rs::inflate::InflateStream::new(zlib_rs::InflateConfig::default());
+```
+"#
+)]
 #[repr(C)]
 pub struct InflateStream<'a> {
     pub(crate) next_in: *mut crate::c_api::Bytef,
@@ -134,20 +145,6 @@ impl<'a> InflateStream<'a> {
         // Safety: InflateStream has an equivalent layout as z_stream
         unsafe { strm.cast::<InflateStream>().as_mut() }
     }
-
-    fn as_z_stream_mut(&mut self) -> &mut z_stream {
-        // safety: a valid &mut InflateStream is also a valid &mut z_stream
-        unsafe { &mut *(self as *mut _ as *mut z_stream) }
-    }
-
-    pub fn new(config: InflateConfig) -> Self {
-        let mut inner = crate::c_api::z_stream::default();
-
-        let ret = crate::inflate::init(&mut inner, config);
-        assert_eq!(ret, ReturnCode::Ok);
-
-        unsafe { core::mem::transmute(inner) }
-    }
 }
 
 const MAX_BITS: u8 = 15; // maximum number of bits in a code
@@ -227,7 +224,8 @@ pub fn uncompress2<'a>(
         ..z_stream::default()
     };
 
-    let err = init(&mut stream, config);
+    // SAFETY: `zalloc`/`zfree` are None so `init` configures a valid default allocator.
+    let err = unsafe { init(&mut stream, config) };
     if err != ReturnCode::Ok {
         return (0, &mut [], err);
     }
@@ -235,38 +233,40 @@ pub fn uncompress2<'a>(
     stream.next_out = dest;
     stream.avail_out = 0;
 
-    let Some(stream) = (unsafe { InflateStream::from_stream_mut(&mut stream) }) else {
+    let Some(inflate_stream) = (unsafe { InflateStream::from_stream_mut(&mut stream) }) else {
         return (0, &mut [], ReturnCode::StreamError);
     };
 
     let err = loop {
-        if stream.avail_out == 0 {
-            stream.avail_out = Ord::min(left, u32::MAX as u64) as u32;
-            left -= stream.avail_out as u64;
+        if inflate_stream.avail_out == 0 {
+            inflate_stream.avail_out = Ord::min(left, u32::MAX as u64) as u32;
+            left -= inflate_stream.avail_out as u64;
         }
 
-        if stream.avail_in == 0 {
-            stream.avail_in = Ord::min(len, u32::MAX as u64) as u32;
-            len -= stream.avail_in as u64;
+        if inflate_stream.avail_in == 0 {
+            inflate_stream.avail_in = Ord::min(len, u32::MAX as u64) as u32;
+            len -= inflate_stream.avail_in as u64;
         }
 
-        let err = unsafe { inflate(stream, InflateFlush::NoFlush) };
+        let err = unsafe { inflate(inflate_stream, InflateFlush::NoFlush) };
 
         if err != ReturnCode::Ok {
             break err;
         }
     };
 
-    let consumed = len + u64::from(stream.avail_in);
+    let consumed = len + u64::from(inflate_stream.avail_in);
     if !output.is_empty() {
-        dest_len_ptr = stream.total_out;
-    } else if stream.total_out != 0 && err == ReturnCode::BufError {
+        dest_len_ptr = inflate_stream.total_out;
+    } else if inflate_stream.total_out != 0 && err == ReturnCode::BufError {
         left = 1;
     }
 
-    let avail_out = stream.avail_out;
+    let avail_out = inflate_stream.avail_out;
 
-    end(stream);
+    let mut stream = MaybeUninit::new(stream);
+    // SAFETY: `stream` was initialized by `init` above and has not yet been ended.
+    unsafe { end(&mut stream) };
 
     let ret = match err {
         ReturnCode::StreamEnd => ReturnCode::Ok,
@@ -2241,8 +2241,24 @@ impl Default for InflateConfig {
     }
 }
 
-/// Initialize the stream in an inflate state
-pub fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
+/// Initialize the stream in an inflate state.
+///
+/// # Safety
+///
+/// The caller must guarantee:
+///
+/// - If both `stream.zalloc` and `stream.zfree` are `Some`, those callbacks and `stream.opaque`
+///   must satisfy the safety contract of [`Allocator::from_raw`].
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0133
+let mut stream = zlib_rs::c_api::z_stream::default();
+let _ = zlib_rs::inflate::init(&mut stream, zlib_rs::InflateConfig::default());
+```
+"#
+)]
+pub unsafe fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
     stream.msg = core::ptr::null_mut();
 
     // for safety we must really make sure that alloc and free are consistent
@@ -2267,11 +2283,14 @@ pub fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
     // TODO this can change depending on the used/supported SIMD instructions
     state.chunksize = 32;
 
-    let alloc = Allocator {
-        zalloc: stream.zalloc.unwrap(),
-        zfree: stream.zfree.unwrap(),
-        opaque: stream.opaque,
-        _marker: PhantomData,
+    // SAFETY: The caller guarantees custom allocator callbacks satisfy `Allocator::from_raw`,
+    // or a valid default allocator was configured above.
+    let alloc = unsafe {
+        Allocator::from_raw(
+            stream.zalloc.unwrap(),
+            stream.zfree.unwrap(),
+            stream.opaque,
+        )
     };
     let allocs = InflateAllocOffsets::new();
 
@@ -2290,25 +2309,28 @@ pub fn init(stream: &mut z_stream, config: InflateConfig) -> ReturnCode {
     let window =
         unsafe { Window::from_padded_raw_parts(window_allocation, window_len, 1 << MAX_WBITS) };
     state.window = window;
+    state.allocation_start = allocation_start.as_ptr();
+    state.total_allocation_size = allocs.total_size;
 
     let state_allocation = unsafe { buf.add(allocs.state_pos).cast::<State>() };
     unsafe { state_allocation.write(state) };
     stream.state = state_allocation.cast::<internal_state>();
 
     // SAFETY: we've correctly initialized the stream to be an InflateStream
-    if let Some(stream) = unsafe { InflateStream::from_stream_mut(stream) } {
-        stream.state.allocation_start = allocation_start.as_ptr();
-        stream.state.total_allocation_size = allocs.total_size;
-        let ret = reset_with_config(stream, config);
-
-        if ret != ReturnCode::Ok {
-            end(stream);
-        }
-
-        ret
+    let ret = if let Some(inflate_stream) = unsafe { InflateStream::from_stream_mut(stream) } {
+        reset_with_config(inflate_stream, config)
     } else {
         ReturnCode::StreamError
+    };
+
+    if ret != ReturnCode::Ok {
+        // SAFETY: `stream` has initialized `zalloc`, `zfree`, `opaque`, and `state` pointing
+        // to the allocation created above. `end` does not write uninitialized bytes into `stream`.
+        let stream = unsafe { &mut *(stream as *mut z_stream).cast::<MaybeUninit<z_stream>>() };
+        unsafe { end(stream) };
     }
+
+    ret
 }
 
 pub fn reset_with_config(stream: &mut InflateStream, config: InflateConfig) -> ReturnCode {
@@ -2497,7 +2519,23 @@ fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
     (got, next)
 }
 
-pub fn sync(stream: &mut InflateStream) -> ReturnCode {
+/// # Safety
+///
+/// The caller must guarantee:
+///
+/// - If `stream.next_in` is non-null and `stream.avail_in != 0`, `stream.next_in` must be valid
+///   for reads of `stream.avail_in` bytes.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0133
+fn call_sync(stream: &mut zlib_rs::inflate::InflateStream<'_>) {
+    let _ = zlib_rs::inflate::sync(stream);
+}
+```
+"#
+)]
+pub unsafe fn sync(stream: &mut InflateStream) -> ReturnCode {
     let state = &mut stream.state;
 
     if stream.avail_in == 0 && state.bit_reader.bits_in_buffer() < 8 {
@@ -2672,20 +2710,76 @@ pub fn set_dictionary(stream: &mut InflateStream, dictionary: &[u8]) -> ReturnCo
     ReturnCode::Ok
 }
 
-pub fn end<'a>(stream: &'a mut InflateStream<'_>) -> &'a mut z_stream {
-    let alloc = stream.alloc;
-    let allocation_start = stream.state.allocation_start;
-    let total_allocation_size = stream.state.total_allocation_size;
+/// Deallocates all dynamically allocated data structures for this stream and sets `state` to null.
+///
+/// # Safety
+///
+/// The caller must guarantee:
+///
+/// - The `zalloc`, `zfree`, and `state` fields of `stream` are initialized.
+/// - If `state` is non-null, `stream` was initialized with [`init`], [`copy`], or [`back_init`]
+///   and has not yet been ended, and `zalloc`, `zfree`, and `opaque` are initialized and match
+///   the allocator used to initialize `state`.
+/// - No [`InflateStream`] reference derived from `stream` may remain live or be used after
+///   calling `end`.
+#[cfg_attr(
+    feature = "__internal-api",
+    doc = r#"
+```compile_fail,E0133
+use core::mem::MaybeUninit;
+
+let mut stream = MaybeUninit::<zlib_rs::c_api::z_stream>::uninit();
+let _ = zlib_rs::inflate::end(&mut stream);
+```
+
+An `&mut InflateStream` cannot be passed to `end`, preventing a live `InflateStream` from
+retaining a null `&mut State`:
+
+```compile_fail,E0308
+fn destroy(stream: &mut zlib_rs::inflate::InflateStream<'_>) {
+    unsafe {
+        let _ = zlib_rs::inflate::end(stream);
+    }
+}
+```
+"#
+)]
+pub unsafe fn end(stream: &mut MaybeUninit<z_stream>) -> ReturnCode {
+    let ptr = stream.as_mut_ptr();
+
+    // SAFETY: The caller guarantees `zalloc`, `zfree`, and `state` are initialized.
+    let Some(zalloc) = (unsafe { *core::ptr::addr_of!((*ptr).zalloc) }) else {
+        return ReturnCode::StreamError;
+    };
+    let Some(zfree) = (unsafe { *core::ptr::addr_of!((*ptr).zfree) }) else {
+        return ReturnCode::StreamError;
+    };
+    let state_ptr = unsafe { *core::ptr::addr_of!((*ptr).state) };
+    if state_ptr.is_null() {
+        return ReturnCode::StreamError;
+    }
+
+    // SAFETY: The caller guarantees `opaque` is initialized and forms a valid allocator
+    // matching `state`.
+    let opaque = unsafe { *core::ptr::addr_of!((*ptr).opaque) };
+    let alloc = unsafe { Allocator::from_raw(zalloc, zfree, opaque) };
+
+    // SAFETY: The caller guarantees non-null `state` points to a valid `State` initialized
+    // by `init`, `copy`, or `back_init`.
+    let state = unsafe { &mut *state_ptr.cast::<State>() };
+    let allocation_start = state.allocation_start;
+    let total_allocation_size = state.total_allocation_size;
 
     let mut window = Window::empty();
-    core::mem::swap(&mut window, &mut stream.state.window);
+    core::mem::swap(&mut window, &mut state.window);
 
-    let stream = stream.as_z_stream_mut();
-    let _ = core::mem::replace(&mut stream.state, core::ptr::null_mut());
+    // SAFETY: `ptr` is valid for writes to `state`.
+    unsafe { core::ptr::write(core::ptr::addr_of_mut!((*ptr).state), core::ptr::null_mut()) };
 
+    // SAFETY: `allocation_start` was allocated by `alloc` with size `total_allocation_size`.
     unsafe { alloc.deallocate(allocation_start, total_allocation_size) };
 
-    stream
+    ReturnCode::Ok
 }
 
 /// # Safety
@@ -2771,29 +2865,109 @@ mod tests {
         ];
 
         let mut stream = z_stream::default();
-        let err = init(&mut stream, InflateConfig { window_bits: 15 });
+        let err = unsafe { init(&mut stream, InflateConfig { window_bits: 15 }) };
         assert_eq!(err, ReturnCode::Ok);
 
-        let stream = unsafe { InflateStream::from_stream_mut(&mut stream) }.unwrap();
+        let inflate_stream = unsafe { InflateStream::from_stream_mut(&mut stream) }.unwrap();
         let start = usize::MAX - 10;
-        stream.state.total = start;
+        inflate_stream.state.total = start;
 
         let mut output = [0u8; 64];
-        stream.next_in = COMPRESSED.as_ptr() as *mut u8;
-        stream.avail_in = COMPRESSED.len() as _;
-        stream.next_out = output.as_mut_ptr();
-        stream.avail_out = output.len() as _;
+        inflate_stream.next_in = COMPRESSED.as_ptr() as *mut u8;
+        inflate_stream.avail_in = COMPRESSED.len() as _;
+        inflate_stream.next_out = output.as_mut_ptr();
+        inflate_stream.avail_out = output.len() as _;
 
-        let err = unsafe { inflate(stream, InflateFlush::NoFlush) };
+        let err = unsafe { inflate(inflate_stream, InflateFlush::NoFlush) };
         assert_eq!(err, ReturnCode::StreamEnd);
 
-        assert_eq!(stream.avail_out as usize, output.len() - ORIGINAL.len());
+        assert_eq!(
+            inflate_stream.avail_out as usize,
+            output.len() - ORIGINAL.len()
+        );
         assert_eq!(&output[..ORIGINAL.len()], ORIGINAL.as_bytes());
         assert_eq!(
-            stream.total_out,
+            inflate_stream.total_out,
             start.wrapping_add(ORIGINAL.len()) as crate::c_api::z_size
         );
 
-        end(stream);
+        let mut stream = MaybeUninit::new(stream);
+        assert_eq!(unsafe { end(&mut stream) }, ReturnCode::Ok);
+    }
+
+    #[test]
+    fn end_clears_state_and_rejects_reuse() {
+        let mut stream = z_stream::default();
+        assert_eq!(
+            unsafe { init(&mut stream, InflateConfig::default()) },
+            ReturnCode::Ok
+        );
+
+        {
+            let inflate_stream = unsafe { InflateStream::from_stream_mut(&mut stream) }.unwrap();
+            assert_eq!(reset(inflate_stream), ReturnCode::Ok);
+        }
+
+        let mut stream = MaybeUninit::new(stream);
+        assert_eq!(unsafe { end(&mut stream) }, ReturnCode::Ok);
+
+        // SAFETY: `end` preserves initialization of `stream` and sets `state` to null.
+        let mut stream = unsafe { stream.assume_init() };
+        assert!(stream.state.is_null());
+        assert!(unsafe { InflateStream::from_stream_mut(&mut stream) }.is_none());
+
+        // Ending an already-ended stream returns StreamError without double-freeing.
+        let mut stream = MaybeUninit::new(stream);
+        assert_eq!(unsafe { end(&mut stream) }, ReturnCode::StreamError);
+    }
+
+    #[test]
+    fn end_partially_initialized_null_state() {
+        let mut stream = MaybeUninit::<z_stream>::uninit();
+        let ptr = stream.as_mut_ptr();
+        unsafe {
+            core::ptr::write(core::ptr::addr_of_mut!((*ptr).zalloc), None);
+            core::ptr::write(core::ptr::addr_of_mut!((*ptr).zfree), None);
+            core::ptr::write(core::ptr::addr_of_mut!((*ptr).state), core::ptr::null_mut());
+            assert_eq!(end(&mut stream), ReturnCode::StreamError);
+        }
+    }
+
+    #[test]
+    fn back_end_clears_state_without_freeing_window() {
+        let mut window_buf = [0u8; 1 << 8];
+        let window = unsafe { Window::from_raw_parts(window_buf.as_mut_ptr(), window_buf.len()) };
+
+        let mut stream = z_stream::default();
+        assert_eq!(
+            unsafe { back_init(&mut stream, InflateConfig { window_bits: 8 }, window) },
+            ReturnCode::Ok
+        );
+        assert!(!stream.state.is_null());
+
+        let mut stream = MaybeUninit::new(stream);
+        assert_eq!(unsafe { back_end(&mut stream) }, ReturnCode::Ok);
+
+        // SAFETY: `back_end` preserves initialization of `stream` and sets `state` to null.
+        let mut stream = unsafe { stream.assume_init() };
+        assert!(stream.state.is_null());
+        assert!(unsafe { InflateStream::from_stream_mut(&mut stream) }.is_none());
+
+        let mut stream = MaybeUninit::new(stream);
+        assert_eq!(unsafe { back_end(&mut stream) }, ReturnCode::StreamError);
+        assert_eq!(window_buf[0], 0);
+    }
+
+    #[test]
+    fn init_invalid_config_cleans_up_state() {
+        let mut stream = z_stream::default();
+        assert_eq!(
+            unsafe { init(&mut stream, InflateConfig { window_bits: 999 }) },
+            ReturnCode::StreamError
+        );
+        assert!(stream.state.is_null());
+
+        let mut stream = MaybeUninit::new(stream);
+        assert_eq!(unsafe { end(&mut stream) }, ReturnCode::StreamError);
     }
 }

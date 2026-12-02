@@ -142,7 +142,8 @@ impl Inflate {
         };
 
         let mut inner = crate::c_api::z_stream::default();
-        let ret = crate::inflate::init(&mut inner, config);
+        // SAFETY: `z_stream::default()` configures a valid default allocator (or leaves it None).
+        let ret = unsafe { crate::inflate::init(&mut inner, config) };
         assert_eq!(ret, ReturnCode::Ok);
 
         Self {
@@ -235,7 +236,13 @@ impl Inflate {
 
 impl Drop for Inflate {
     fn drop(&mut self) {
-        let _ = crate::inflate::end(self.stream());
+        // SAFETY: `self.inner` was initialized by `inflate::init` and has not yet been ended.
+        // `inflate::end` does not write uninitialized bytes into `self.inner`.
+        let stream = unsafe {
+            &mut *(&mut self.inner as *mut crate::c_api::z_stream)
+                .cast::<MaybeUninit<crate::c_api::z_stream>>()
+        };
+        let _ = unsafe { crate::inflate::end(stream) };
     }
 }
 
@@ -348,7 +355,8 @@ impl Deflate {
     /// This allocates, so should be done with care.
     pub fn new_with_config(config: DeflateConfig) -> Self {
         let mut inner = crate::c_api::z_stream::default();
-        let ret = crate::deflate::init(&mut inner, config);
+        // SAFETY: `z_stream::default()` configures a valid default allocator (or leaves it None).
+        let ret = unsafe { crate::deflate::init(&mut inner, config) };
         assert_eq!(ret, ReturnCode::Ok);
 
         Self {
@@ -403,7 +411,8 @@ impl Deflate {
         let start_in = self.inner.next_in;
         let start_out = self.inner.next_out;
 
-        let ret = crate::deflate::deflate(self.stream(), flush).into();
+        // SAFETY: `next_in`/`avail_in` and `next_out`/`avail_out` point to `input` and `output`.
+        let ret = unsafe { crate::deflate::deflate(self.stream(), flush) }.into();
 
         self.total_in += (self.inner.next_in as usize - start_in as usize) as u64;
         self.total_out += (self.inner.next_out as usize - start_out as usize) as u64;
@@ -453,7 +462,8 @@ impl Deflate {
         self.inner.avail_in = 0;
         self.inner.avail_out = 0;
 
-        let rc = crate::deflate::params(self.stream(), level, Default::default());
+        // SAFETY: `next_in` is null (`avail_in == 0`) and `avail_out == 0` with non-null `next_out`.
+        let rc = unsafe { crate::deflate::params(self.stream(), level, Default::default()) };
 
         // Actually clear the output pointer as well, so that any attempt to
         // use it will fail with an error
@@ -470,8 +480,13 @@ impl Deflate {
 
 impl Drop for Deflate {
     fn drop(&mut self) {
-        // SAFETY: We don't write uninit
-        let _ = crate::deflate::end(unsafe { self.stream().as_partially_init().as_maybe_uninit() });
+        // SAFETY: `self.inner` was initialized by `deflate::init` and has not yet been ended.
+        // `deflate::end` does not write uninitialized bytes into `self.inner`.
+        let stream = unsafe {
+            &mut *(&mut self.inner as *mut crate::c_api::z_stream)
+                .cast::<MaybeUninit<crate::c_api::z_stream>>()
+        };
+        let _ = unsafe { crate::deflate::end(stream) };
     }
 }
 

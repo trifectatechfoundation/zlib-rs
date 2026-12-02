@@ -18,7 +18,7 @@ pub fn test(data: &[u8], config: DeflateConfig) -> bool {
 
     // only proceed if this is a valid config
     let mut stream = libz_rs_sys::z_stream::default();
-    let err = zlib_rs::deflate::init(&mut stream, config);
+    let err = unsafe { zlib_rs::deflate::init(&mut stream, config) };
     if err != ReturnCode::Ok {
         return true;
     }
