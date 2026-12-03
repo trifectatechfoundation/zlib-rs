@@ -3553,3 +3553,43 @@ fn test_bit_buffer_with_whole_bytes_does_not_rewind_past_next_in() {
         assert_eq!(output, [0xa5; 128]);
     }
 }
+
+#[test]
+fn streaming_inflate_updates_adler_each_call() {
+    // Valid zlib stream with stored block "abc" and Adler-32 0x024d0127
+    let input = [
+        0x78u8, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, b'a', b'b', b'c', 0x02, 0x4d, 0x01, 0x27,
+    ];
+
+    assert_eq_rs_ng!({
+        let mut out = [0u8; 3];
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+        assert_eq!(
+            inflateInit_(stream.as_mut_ptr(), VERSION, STREAM_SIZE),
+            Z_OK
+        );
+        let stream = stream.assume_init_mut();
+        stream.next_in = input.as_ptr() as *mut u8;
+        stream.avail_in = input.len() as u32;
+
+        stream.next_out = out.as_mut_ptr();
+        stream.avail_out = 1;
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_OK);
+        assert_eq!(stream.total_out, 1);
+        assert_eq!(stream.adler, 0x0062_0062);
+
+        stream.avail_out = 1;
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_OK);
+        assert_eq!(stream.total_out, 2);
+        assert_eq!(stream.adler, 0x0126_00c4);
+
+        stream.avail_out = 1;
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(stream.total_out, 3);
+        assert_eq!(stream.adler, 0x024d_0127);
+        assert_eq!(&out, b"abc");
+
+        assert_eq!(inflateEnd(stream), Z_OK);
+    });
+}

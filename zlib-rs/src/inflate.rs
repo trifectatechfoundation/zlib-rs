@@ -2549,8 +2549,6 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
     stream.avail_out = (state.writer.capacity() - state.writer.len()) as u32;
     stream.next_out = state.writer.next_out() as *mut u8;
 
-    stream.adler = state.checksum as z_checksum;
-
     let valid_mode = |mode| !matches!(mode, Mode::Bad | Mode::Mem | Mode::Sync);
     let not_done = |mode| {
         !matches!(
@@ -2575,6 +2573,8 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
             &mut state.crc_fold,
         );
     }
+
+    stream.adler = state.checksum as z_checksum;
 
     if let Some(msg) = state.error_message {
         assert!(msg.ends_with('\0'));
