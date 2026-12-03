@@ -1488,6 +1488,8 @@ impl State<'_> {
 
                         self.bit_reader.init_bits();
 
+                        mode = Mode::CopyBlock;
+
                         if let InflateFlush::Trees = self.flush {
                             break 'label self.inflate_leave(ReturnCode::Ok);
                         } else {

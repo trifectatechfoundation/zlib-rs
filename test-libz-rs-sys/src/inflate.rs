@@ -3593,3 +3593,106 @@ fn streaming_inflate_updates_adler_each_call() {
         assert_eq!(inflateEnd(stream), Z_OK);
     });
 }
+
+#[test]
+fn stored_block_trees_resumes_payload() {
+    assert_eq_rs_ng!({
+        // Final stored block: len=4, payload="abcd"
+        let input = [0x01u8, 0x04, 0x00, 0xfb, 0xff, b'a', b'b', b'c', b'd'];
+        let mut output = [0u8; 16];
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+        assert_eq!(
+            inflateInit2_(stream.as_mut_ptr(), -15, VERSION, STREAM_SIZE),
+            Z_OK
+        );
+        let stream = stream.assume_init_mut();
+        stream.next_in = input.as_ptr() as *mut u8;
+        stream.avail_in = input.len() as u32;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as u32;
+
+        assert_eq!(inflate(stream, Z_TREES), Z_OK);
+        assert_eq!(stream.total_in, 5);
+        assert_eq!(stream.total_out, 0);
+        assert_eq!(stream.data_type, 64 | 256);
+
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(stream.total_in, input.len() as _);
+        assert_eq!(stream.total_out, 4);
+        assert_eq!(&output[..4], b"abcd");
+        assert_eq!(inflateEnd(stream), Z_OK);
+    });
+
+    assert_eq_rs_ng!({
+        // Final stored block whose payload begins with a valid LEN/NLEN pair (len=1, nlen=0xfffe).
+        let input = [0x01u8, 0x05, 0x00, 0xfa, 0xff, 0x01, 0x00, 0xfe, 0xff, b'A'];
+        let mut output = [0u8; 16];
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+        assert_eq!(
+            inflateInit2_(stream.as_mut_ptr(), -15, VERSION, STREAM_SIZE),
+            Z_OK
+        );
+        let stream = stream.assume_init_mut();
+        stream.next_in = input.as_ptr() as *mut u8;
+        stream.avail_in = input.len() as u32;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as u32;
+
+        assert_eq!(inflate(stream, Z_TREES), Z_OK);
+        assert_eq!(stream.total_in, 5);
+        assert_eq!(stream.total_out, 0);
+        assert_eq!(stream.data_type, 64 | 256);
+
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(stream.total_in, input.len() as _);
+        assert_eq!(stream.total_out, 5);
+        assert_eq!(&output[..5], &[0x01, 0x00, 0xfe, 0xff, b'A']);
+        assert_eq!(inflateEnd(stream), Z_OK);
+    });
+
+    assert_eq_rs_ng!({
+        // Non-final stored block "hi" followed by a final empty stored block.
+        let input = [
+            0x00u8, 0x02, 0x00, 0xfd, 0xff, b'h', b'i', 0x01, 0x00, 0x00, 0xff, 0xff,
+        ];
+        let mut output = [0u8; 16];
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+        assert_eq!(
+            inflateInit2_(stream.as_mut_ptr(), -15, VERSION, STREAM_SIZE),
+            Z_OK
+        );
+        let stream = stream.assume_init_mut();
+        stream.next_in = input.as_ptr() as *mut u8;
+        stream.avail_in = input.len() as u32;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as u32;
+
+        // First block header (non-final)
+        assert_eq!(inflate(stream, Z_TREES), Z_OK);
+        assert_eq!(stream.total_in, 5);
+        assert_eq!(stream.total_out, 0);
+        assert_eq!(stream.data_type, 256);
+
+        // First block payload + end-of-block boundary
+        assert_eq!(inflate(stream, Z_TREES), Z_OK);
+        assert_eq!(stream.total_in, 7);
+        assert_eq!(stream.total_out, 2);
+        assert_eq!(&output[..2], b"hi");
+        assert_eq!(stream.data_type, 128);
+
+        // Second block header (final, empty)
+        assert_eq!(inflate(stream, Z_TREES), Z_OK);
+        assert_eq!(stream.total_in, 12);
+        assert_eq!(stream.total_out, 2);
+        assert_eq!(stream.data_type, 64 | 256);
+
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(stream.total_in, input.len() as _);
+        assert_eq!(stream.total_out, 2);
+        assert_eq!(&output[..2], b"hi");
+        assert_eq!(inflateEnd(stream), Z_OK);
+    });
+}
