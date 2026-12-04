@@ -1949,6 +1949,162 @@ fn gzseek_gzsetparams() {
 }
 
 #[test]
+fn gzseek_initial_before_write() {
+    let temp_dir_path = temp_base();
+    let temp_dir = tempfile::TempDir::new_in(temp_dir_path).unwrap();
+    let temp_path = temp_dir.path();
+
+    // Use a 1024-byte buffer (2048-byte `input` allocation) so allocators reuse
+    // freed heap blocks without zero-clearing, reliably catching uninitialized reads.
+    const BUF_SIZE: c_uint = 1024;
+    // Exercise a 1-byte seek, a seek shorter than `in_size` past freelist metadata,
+    // and a seek spanning multiple input buffers.
+    const SEEK_LENS: [usize; 3] = [1, 32, BUF_SIZE as usize + 3];
+
+    // Prime the allocator's free list with non-zero bytes of the exact `state.input`
+    // buffer allocation size/alignment (works for both `rust-allocator` and `c-allocator`).
+    let poison_buf = [0xA5u8; BUF_SIZE as usize];
+    let poison_path = path(temp_path, "poison");
+    let poison_allocator = || {
+        let file = unsafe {
+            gzopen(
+                CString::new(poison_path.as_str()).unwrap().as_ptr(),
+                CString::new("wT").unwrap().as_ptr(),
+            )
+        };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, BUF_SIZE) }, 0);
+        // Write BUF_SIZE - 1 bytes so they are copied into `state.input` (the small-write path),
+        // then close so `state.input` is freed while still containing non-zero bytes.
+        assert_eq!(
+            unsafe {
+                gzwrite(
+                    file,
+                    poison_buf.as_ptr().cast::<c_void>(),
+                    (BUF_SIZE - 1) as _,
+                )
+            },
+            (BUF_SIZE - 1) as c_int
+        );
+        assert_eq!(unsafe { gzclose(file) }, Z_OK);
+    };
+
+    let verify_file = |file_name: &str, expected: &[u8]| {
+        let file = unsafe {
+            gzopen(
+                CString::new(file_name).unwrap().as_ptr(),
+                CString::new("r").unwrap().as_ptr(),
+            )
+        };
+        assert!(!file.is_null());
+        let mut buf = vec![0x5Au8; expected.len() + 1];
+        let n = unsafe { gzread(file, buf.as_mut_ptr().cast::<c_void>(), buf.len() as _) };
+        assert_eq!(n, expected.len() as c_int);
+        assert_eq!(&buf[..expected.len()], expected);
+        assert_eq!(unsafe { gzclose(file) }, Z_OK);
+    };
+
+    for &seek_len in &SEEK_LENS {
+        for mode in ["w", "wT"] {
+            // 1. Fresh stream -> gzseek -> gzputc -> gzclose
+            {
+                let file_name = path(temp_path, &format!("putc_{mode}_{seek_len}.gz"));
+                let file = unsafe {
+                    gzopen(
+                        CString::new(file_name.as_str()).unwrap().as_ptr(),
+                        CString::new(mode).unwrap().as_ptr(),
+                    )
+                };
+                assert!(!file.is_null());
+                assert_eq!(unsafe { gzbuffer(file, BUF_SIZE) }, 0);
+                assert_eq!(
+                    unsafe { gzseek(file, seek_len as _, libc::SEEK_SET) },
+                    seek_len as _
+                );
+                poison_allocator();
+                assert_eq!(unsafe { gzputc(file, b'A' as _) }, b'A' as _);
+                assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+                let mut expected = vec![0u8; seek_len];
+                expected.push(b'A');
+                verify_file(&file_name, &expected);
+            }
+
+            // 2. Fresh stream -> gzseek -> gzflush -> gzclose
+            {
+                let file_name = path(temp_path, &format!("flush_{mode}_{seek_len}.gz"));
+                let file = unsafe {
+                    gzopen(
+                        CString::new(file_name.as_str()).unwrap().as_ptr(),
+                        CString::new(mode).unwrap().as_ptr(),
+                    )
+                };
+                assert!(!file.is_null());
+                assert_eq!(unsafe { gzbuffer(file, BUF_SIZE) }, 0);
+                assert_eq!(
+                    unsafe { gzseek(file, seek_len as _, libc::SEEK_SET) },
+                    seek_len as _
+                );
+                poison_allocator();
+                assert_eq!(unsafe { gzflush(file, Z_SYNC_FLUSH) }, Z_OK);
+                assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+                let expected = vec![0u8; seek_len];
+                verify_file(&file_name, &expected);
+            }
+
+            // 3. Fresh stream -> gzseek -> gzclose
+            {
+                let file_name = path(temp_path, &format!("close_{mode}_{seek_len}.gz"));
+                let file = unsafe {
+                    gzopen(
+                        CString::new(file_name.as_str()).unwrap().as_ptr(),
+                        CString::new(mode).unwrap().as_ptr(),
+                    )
+                };
+                assert!(!file.is_null());
+                assert_eq!(unsafe { gzbuffer(file, BUF_SIZE) }, 0);
+                assert_eq!(
+                    unsafe { gzseek(file, seek_len as _, libc::SEEK_SET) },
+                    seek_len as _
+                );
+                poison_allocator();
+                assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+                let expected = vec![0u8; seek_len];
+                verify_file(&file_name, &expected);
+            }
+        }
+
+        // 4. Fresh compressed stream -> gzseek -> gzsetparams -> gzclose
+        //    (gzsetparams is not supported in direct mode.)
+        {
+            let file_name = path(temp_path, &format!("setparams_{seek_len}.gz"));
+            let file = unsafe {
+                gzopen(
+                    CString::new(file_name.as_str()).unwrap().as_ptr(),
+                    CString::new("w").unwrap().as_ptr(),
+                )
+            };
+            assert!(!file.is_null());
+            assert_eq!(unsafe { gzbuffer(file, BUF_SIZE) }, 0);
+            assert_eq!(
+                unsafe { gzseek(file, seek_len as _, libc::SEEK_SET) },
+                seek_len as _
+            );
+            poison_allocator();
+            assert_eq!(unsafe { gzsetparams(file, 9, Z_HUFFMAN_ONLY) }, Z_OK);
+            assert_eq!(unsafe { gzputc(file, b'B' as _) }, b'B' as _);
+            assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+            let mut expected = vec![0u8; seek_len];
+            expected.push(b'B');
+            verify_file(&file_name, &expected);
+        }
+    }
+}
+
+#[test]
 fn gzseek_error() {
     // gzseek on a null file handle should return -1.
     assert_eq!(unsafe { gzseek(ptr::null_mut(), 0, libc::SEEK_CUR) }, -1);
