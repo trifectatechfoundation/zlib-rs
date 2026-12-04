@@ -499,6 +499,9 @@ pub(crate) struct State<'a> {
     /// - bit 2 true to validate check value
     wrap: u8,
 
+    /// requested wrap
+    reqwrap: u8,
+
     flush: InflateFlush,
 
     // allocated window if needed (capacity == 0 if unused)
@@ -582,6 +585,7 @@ impl<'a> State<'a> {
 
             flags: Flags::default(),
             wrap: 0,
+            reqwrap: 0,
             mode: Mode::Head,
             length: 0,
 
@@ -2451,6 +2455,7 @@ pub fn reset_with_config(stream: &mut InflateStream, config: InflateConfig) -> R
         return ReturnCode::StreamError;
     }
 
+    stream.state.reqwrap = wrap as u8;
     stream.state.wrap = wrap as u8;
     stream.state.wbits = window_bits as _;
     stream.state.window.set_size(
@@ -2465,6 +2470,8 @@ pub fn reset_with_config(stream: &mut InflateStream, config: InflateConfig) -> R
 }
 
 pub fn reset(stream: &mut InflateStream) -> ReturnCode {
+    stream.state.wrap = stream.state.reqwrap;
+
     // reset the state of the window
     stream.state.window.clear();
 
@@ -2647,12 +2654,6 @@ pub fn sync(stream: &mut InflateStream) -> ReturnCode {
         return ReturnCode::DataError;
     }
 
-    if state.gzip_flags == -1 {
-        state.wrap = 0; /* if no header yet, treat as raw */
-    } else {
-        state.wrap &= !4; /* no point in computing a check value now */
-    }
-
     let flags = state.gzip_flags;
     let total_in = stream.total_in;
     let total_out = stream.total_out;
@@ -2663,6 +2664,11 @@ pub fn sync(stream: &mut InflateStream) -> ReturnCode {
     stream.total_out = total_out;
 
     stream.state.gzip_flags = flags;
+    if flags == -1 {
+        stream.state.wrap = 0; /* if no header yet, treat as raw */
+    } else {
+        stream.state.wrap &= !4; /* no point in computing a check value now */
+    }
     stream.state.mode = Mode::Type;
 
     ReturnCode::Ok
@@ -2739,6 +2745,12 @@ pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
         stream.state.wrap |= 0b100;
     } else {
         stream.state.wrap &= !0b100;
+    }
+
+    if check && stream.state.reqwrap != 0 {
+        stream.state.reqwrap |= 0b100;
+    } else {
+        stream.state.reqwrap &= !0b100;
     }
 
     ReturnCode::Ok
@@ -2937,5 +2949,93 @@ mod tests {
         );
 
         end(unsafe { stream.as_partially_init().as_maybe_uninit() });
+    }
+
+    #[test]
+    fn reset_restores_wrap_after_sync() {
+        const COMPRESSED: [u8; 52] = [
+            0x78, 0x9c, 0x0b, 0xc9, 0x48, 0x55, 0x28, 0x2c, 0xcd, 0x4c, 0xce, 0x56, 0x48, 0x2a,
+            0xca, 0x2f, 0xcf, 0x53, 0x48, 0xcb, 0xaf, 0x50, 0xc8, 0x2a, 0xcd, 0x2d, 0x48, 0x4d,
+            0x51, 0xc8, 0x2f, 0x4b, 0x2d, 0x52, 0x28, 0xc9, 0x48, 0x55, 0xc8, 0x49, 0xac, 0xaa,
+            0x54, 0x48, 0xc9, 0x4f, 0x07, 0x00, 0x6b, 0x93, 0x10, 0x30,
+        ];
+
+        let mut bad_checksum = COMPRESSED;
+        bad_checksum[51] ^= 0x01;
+
+        let mut stream = z_stream::default();
+        assert_eq!(
+            init(&mut stream, InflateConfig { window_bits: 15 }),
+            ReturnCode::Ok
+        );
+        let stream = unsafe { InflateStream::from_stream_mut(&mut stream) }.unwrap();
+
+        let mut output = [0u8; 64];
+
+        // Case 1: header was seen (gzip_flags == 0), then data error, then sync, then reset.
+        let bad_block = [0x78u8, 0x9c, 0x06];
+        stream.next_in = bad_block.as_ptr() as *mut u8;
+        stream.avail_in = bad_block.len() as _;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as _;
+        assert_eq!(
+            unsafe { inflate(stream, InflateFlush::NoFlush) },
+            ReturnCode::DataError
+        );
+
+        let sync_bytes = [0x00u8, 0x00, 0xff, 0xff];
+        stream.next_in = sync_bytes.as_ptr() as *mut u8;
+        stream.avail_in = sync_bytes.len() as _;
+        assert_eq!(sync(stream), ReturnCode::Ok);
+        assert_eq!(reset(stream), ReturnCode::Ok);
+
+        stream.next_in = bad_checksum.as_ptr() as *mut u8;
+        stream.avail_in = bad_checksum.len() as _;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as _;
+        assert_eq!(
+            unsafe { inflate(stream, InflateFlush::NoFlush) },
+            ReturnCode::DataError
+        );
+
+        // Case 2: no header seen yet (gzip_flags == -1), sync sets wrap = 0, reset restores wrap.
+        assert_eq!(reset(stream), ReturnCode::Ok);
+        let bad_header = [0x00u8, 0x00];
+        stream.next_in = bad_header.as_ptr() as *mut u8;
+        stream.avail_in = bad_header.len() as _;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as _;
+        assert_eq!(
+            unsafe { inflate(stream, InflateFlush::NoFlush) },
+            ReturnCode::DataError
+        );
+
+        stream.next_in = sync_bytes.as_ptr() as *mut u8;
+        stream.avail_in = sync_bytes.len() as _;
+        assert_eq!(sync(stream), ReturnCode::Ok);
+        assert_eq!(reset(stream), ReturnCode::Ok);
+
+        stream.next_in = COMPRESSED.as_ptr() as *mut u8;
+        stream.avail_in = COMPRESSED.len() as _;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as _;
+        assert_eq!(
+            unsafe { inflate(stream, InflateFlush::NoFlush) },
+            ReturnCode::StreamEnd
+        );
+
+        // Case 3: validate(false) persists across reset.
+        assert_eq!(validate(stream, false), ReturnCode::Ok);
+        assert_eq!(reset(stream), ReturnCode::Ok);
+        stream.next_in = bad_checksum.as_ptr() as *mut u8;
+        stream.avail_in = bad_checksum.len() as _;
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as _;
+        assert_eq!(
+            unsafe { inflate(stream, InflateFlush::NoFlush) },
+            ReturnCode::StreamEnd
+        );
+
+        end(stream);
     }
 }
