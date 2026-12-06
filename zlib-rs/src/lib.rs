@@ -8,6 +8,7 @@
         powerpc_target_feature
     )
 )]
+#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 
 #[cfg(any(feature = "rust-allocator", feature = "c-allocator"))]
 extern crate alloc;
