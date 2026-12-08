@@ -225,11 +225,14 @@ mod null {
         assert_eq_rs_ng!({ crc32_combine(0, 123, 16) });
         assert_eq_rs_ng!({ crc32_combine(1, 123, 16) });
 
-        // interestingly, stock zlib just loops infinitely for this input
+        // zlib-ng 2.3.3 loops infinitely for this input; zlib (ba829a45) and zlib-ng
+        // (c6df39a0) now return zero for a negative length
         // assert_eq_rs_ng!({ crc32_combine(2, 123, -16) });
 
-        // so let's just lock in what we do
-        assert_eq!(libz_rs_sys::crc32_combine(2, 123, -16), 2171032315);
+        assert_eq!(libz_rs_sys::crc32_combine(2, 123, -16), 0);
+        assert_eq!(libz_rs_sys::crc32_combine64(2, 123, -16), 0);
+        assert_eq!(libz_rs_sys::crc32_combine_gen(-16), 0);
+        assert_eq!(libz_rs_sys::crc32_combine_gen64(-16), 0);
     }
 
     #[test]
