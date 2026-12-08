@@ -2251,6 +2251,7 @@ unsafe fn inflate_fast_help_impl<const FEATURES: usize>(state: &mut State, _star
                 continue 'dolen;
             } else if op & 32 != 0 {
                 // end of block
+                state.back = usize::MAX;
                 state.mode = Mode::Type;
                 break 'outer;
             } else {
