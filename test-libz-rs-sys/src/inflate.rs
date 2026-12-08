@@ -3696,3 +3696,50 @@ fn stored_block_trees_resumes_payload() {
         assert_eq!(inflateEnd(stream), Z_OK);
     });
 }
+
+#[test]
+fn mark_resets_back_after_fast_end_of_block() {
+    // A fixed block containing "AA", then a final stored block of 16 "B"s.
+    let mut input = [0x42u8; 24];
+    input[..8].copy_from_slice(&[0x72, 0x74, 0x04, 0x04, 0x10, 0x00, 0xef, 0xff]);
+    let mut output = [0u8; 300];
+
+    assert_eq_rs_ng!({
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+        assert_eq!(
+            inflateInit2_(
+                stream.as_mut_ptr(),
+                -15,
+                zlibVersion(),
+                core::mem::size_of::<z_stream>() as i32,
+            ),
+            Z_OK
+        );
+
+        let stream = stream.assume_init_mut();
+        stream.next_in = input.as_mut_ptr();
+        stream.avail_in = input.len() as u32;
+        stream.next_out = output.as_mut_ptr();
+
+        // Too little output space for the fast path: stop inside the block.
+        stream.avail_out = 1;
+        assert_eq!(inflate(stream, Z_BLOCK), Z_OK);
+        let mark = inflateMark(stream);
+        assert_eq!((mark >> 16, mark & 0xffff), (8, 0));
+
+        // Enough input and output: the fast path reaches the end of the block.
+        stream.avail_out = output.len() as u32 - 1;
+        let result = inflate(stream, Z_BLOCK);
+        let mark = inflateMark(stream);
+
+        assert_eq!(result, Z_OK);
+        assert_eq!(stream.data_type & 128, 128);
+        assert_eq!(stream.total_out, 2);
+        assert_eq!((mark >> 16, mark & 0xffff), (-1, 0));
+
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(&output[..18], b"AABBBBBBBBBBBBBBBB");
+        assert_eq!(inflateEnd(stream), Z_OK);
+    })
+}
