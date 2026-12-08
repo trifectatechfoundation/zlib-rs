@@ -745,6 +745,72 @@ fn gz_header_text_and_hcrc_check() {
 }
 
 #[test]
+fn gzip_header_long_name_and_comment() {
+    // A name or comment that does not fit in the pending buffer (512 bytes at memLevel 1)
+    // is written across several calls.
+    for (name_len, comment_len) in [(600, 0), (0, 511), (0, 512), (0, 639)] {
+        assert_eq_rs_ng!({
+            let mut name = vec![b'n'; name_len];
+            name.push(0);
+            let mut comment = vec![b'c'; comment_len];
+            comment.push(0);
+
+            let mut strm = MaybeUninit::<z_stream>::zeroed();
+            let err = deflateInit2_(
+                strm.as_mut_ptr(),
+                6,
+                8,
+                31,
+                1,
+                0,
+                zlibVersion(),
+                core::mem::size_of::<z_stream>() as _,
+            );
+            assert_eq!(err, 0);
+            let strm = strm.assume_init_mut();
+
+            let mut header = gz_header {
+                text: 0,
+                time: 0,
+                os: 0,
+                extra: core::ptr::null_mut(),
+                extra_len: 0,
+                name: name.as_mut_ptr(),
+                comment: comment.as_mut_ptr(),
+                hcrc: 1,
+                xflags: 0,
+                extra_max: 0,
+                name_max: 0,
+                comm_max: 0,
+                done: 0,
+            };
+            assert_eq!(deflateSetHeader(strm, &mut header), 0);
+
+            let input = b"hello";
+            strm.next_in = input.as_ptr().cast_mut();
+            strm.avail_in = input.len() as _;
+
+            let mut output = Vec::new();
+            let mut chunk = [0u8; 509];
+            let mut err = 0;
+            for _ in 0..64 {
+                strm.next_out = chunk.as_mut_ptr();
+                strm.avail_out = chunk.len() as _;
+                err = deflate(strm, DeflateFlush::Finish as i32);
+                output.extend_from_slice(&chunk[..chunk.len() - strm.avail_out as usize]);
+                if err != 0 {
+                    break;
+                }
+            }
+
+            deflateEnd(strm);
+
+            (err, output)
+        });
+    }
+}
+
+#[test]
 #[cfg_attr(miri, ignore = "slow")]
 fn deflate_bound_gzip_header() {
     ::quickcheck::quickcheck(deflate_bound_gzip_header_help as fn(_) -> _);
