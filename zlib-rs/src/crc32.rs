@@ -5,6 +5,16 @@ use crate::CRC32_INITIAL_VALUE;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod acle;
 mod braid;
+// Only targets without CRC instructions use this module, so other targets don't compile it.
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))
+))]
+mod chorba;
 mod combine;
 #[cfg(target_arch = "loongarch64")]
 mod loongarch;
@@ -92,7 +102,13 @@ impl Crc32Fold {
                     return;
                 }
             }
-            _ => { /* fall through */ }
+            _ => {
+                // Without CRC instructions, folding long inputs with XORs is faster than the braid.
+                if src.len() >= self::chorba::MIN_LEN {
+                    self.value = self::chorba::crc32_chorba(self.value, src);
+                    return;
+                }
+            }
         }
 
         // NOTE: the start value is ignored.
