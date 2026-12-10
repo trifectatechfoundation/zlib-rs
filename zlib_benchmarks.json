@@ -5,11 +5,11 @@
             "label": "🦀 Rust"
         },
         "gcc": {
-            "version": "gcc --version | head -n 1",
+            "version": "gcc-16 --version | head -n 1 | sed 's/-16//'",
             "label": "🐄 GCC"
         },
         "clang": {
-            "version": "clang --version | head -n 1",
+            "version": "clang-23 --version | head -n 1",
             "label": "🐉 Clang"
         }
     },

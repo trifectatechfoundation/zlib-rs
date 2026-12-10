@@ -29,30 +29,37 @@ jobs:
   bench:
     name: "Benchmark ${{ matrix.name }}"
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     timeout-minutes: 30
     strategy:
       matrix:
         include:
           - name: linux-x86
             os: [benchmark, X64]
-            target: "x86_64-unknown-linux-gnu"
+            container: docker.io/library/debian:forky-slim
           - name: macos-arm64
             os: [benchmark, ARM64, macOS]
-            target: "aarch64-apple-darwin"
           - name: linux-arm64
             os: [benchmark, ARM64, linux]
-            target: "aarch64-unknown-linux-musl"
+            container: docker.io/library/debian:forky-slim
           - name: linux-loongarch64
             os: [benchmark, loong64, linux]
-            target: "loongarch64-unknown-linux-musl"
+            # Docker Hub doesn't support loong64, but Debian does
+            container: ghcr.io/loong64/debian:forky-slim
             flags: "--features=lsx"
             rust: nightly
           - name: linux-ppc64le
             os: [benchmark, ppc64le, linux]
-            target: "powerpc64le-unknown-linux-musl"
+            container: docker.io/library/debian:forky-slim
             flags: "--features=altivec"
             rust: nightly
     steps:
+      - name: Install dependencies
+        if: ${{ matrix.container }}
+        run: |
+          apt update
+          apt -y upgrade
+          apt -y install --no-install-recommends ca-certificates clang-23 cmake curl gcc-16 g++-16 git make nodejs libhwloc-dev libudev-dev linux-perf openssh-client pkg-config util-linux
       - name: Checkout sources
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
@@ -63,22 +70,21 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: ${{ matrix.rust || 'stable' }}
-          targets: "${{ matrix.target }}"
       - name: cargo build
         env:
-          RUSTFLAGS: "-Cllvm-args=-enable-dfa-jump-thread"
+          RUSTFLAGS: "-Cllvm-args=-enable-dfa-jump-thread -Clinker=gcc-16"
         run: |
           . "$HOME/.cargo/env"
           rustc --version
-          CC=gcc cargo build --target ${{matrix.target}} -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
-          cp target/${{matrix.target}}/release/examples/blogpost-compress .
-          cp target/${{matrix.target}}/release/examples/blogpost-uncompress .
+          CC=gcc-16 CXX=g++-16 cargo build -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
+          cp target/release/examples/blogpost-compress .
+          cp target/release/examples/blogpost-uncompress .
           cp blogpost-compress blogpost-compress-ng-gcc
           cp blogpost-uncompress blogpost-uncompress-ng-gcc
           cargo clean
-          CC=clang cargo build --target ${{matrix.target}} -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
-          cp target/${{matrix.target}}/release/examples/blogpost-compress blogpost-compress-ng-clang
-          cp target/${{matrix.target}}/release/examples/blogpost-uncompress blogpost-uncompress-ng-clang
+          CC=clang-23 CXX=clang++-23 cargo build -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
+          cp target/release/examples/blogpost-compress blogpost-compress-ng-clang
+          cp target/release/examples/blogpost-uncompress blogpost-uncompress-ng-clang
           cp blogpost-compress blogpost-compress-ng-gcc
           cp blogpost-uncompress blogpost-uncompress-ng-gcc
           cargo clean
@@ -89,16 +95,19 @@ jobs:
           else
               printf '%s\n' '/^libz-sys =/c\' 'libz-sys = { git = "https://github.com/folkertdev/libz-chromium-sys", rev = "121d1d87fa72adfe347fb0dbc0e467786ff39549", default-features = false, features = ["zlib-ng"] }' | sed -i '' -f - Cargo.toml
           fi
-          CC=gcc cargo build --target ${{matrix.target}} -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
-          cp target/${{matrix.target}}/release/examples/blogpost-compress blogpost-compress-chromium-gcc
-          cp target/${{matrix.target}}/release/examples/blogpost-uncompress blogpost-uncompress-chromium-gcc
+          CC=gcc-16 CXX=g++-16 cargo build -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
+          cp target/release/examples/blogpost-compress blogpost-compress-chromium-gcc
+          cp target/release/examples/blogpost-uncompress blogpost-uncompress-chromium-gcc
           cargo clean
-          CC=clang cargo build --target ${{matrix.target}} -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
-          cp target/${{matrix.target}}/release/examples/blogpost-compress blogpost-compress-chromium-clang
-          cp target/${{matrix.target}}/release/examples/blogpost-uncompress blogpost-uncompress-chromium-clang
+          CC=clang-23 CXX=clang++-23 cargo build -p test-libz-rs-sys --release --examples ${{ matrix.flags }}
+          cp target/release/examples/blogpost-compress blogpost-compress-chromium-clang
+          cp target/release/examples/blogpost-uncompress blogpost-uncompress-chromium-clang
       - name: Benchmark
         uses: trifectatechfoundation/benchmarker-action@main # zizmor: ignore[unpinned-uses] controlled by us
+        env:
+          RUSTFLAGS: "-Clinker=gcc-16"
         with:
+          known-hosts: "${{ secrets.BENCH_DATA_HOST_KEY }}"
           deploy-key: "${{ secrets.BENCH_DATA_DEPLOY_KEY }}"
           bench-repo: "git@github.com:trifectatechfoundation/zlib-rs-bench.git"
           metric-key: "${{ matrix.name }}"
