@@ -227,8 +227,9 @@ fn insert_match(state: &mut State, mut m: Match) {
         return;
     }
 
-    // Insert new strings in the hash table only if the match length
-    // is not too large. This saves time but degrades compression.
+    // Skip most hash insertions for long matches, trading compression ratio for speed.
+    // Threshold restored by Dead2 in zlib-ng, ported in zlib-rs #423.
+    // https://github.com/zlib-ng/zlib-ng/commit/3f92068b5d4bbcd3ce6ed280262cf6b373ab0beb
     if usize::from(m.match_length) <= 16 * state.max_insert_length()
         && state.lookahead >= WANT_MIN_MATCH
     {
