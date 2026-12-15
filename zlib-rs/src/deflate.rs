@@ -2960,7 +2960,8 @@ pub(crate) fn flush_pending(stream: &mut DeflateStream) {
 /// [`ReturnCode`] indicating the result of the operation. Returns [`ReturnCode::BufError`] if
 /// there is insufficient output space.
 ///
-/// Use [`compress_bound`] for an upper bound on how large the output buffer needs to be.
+/// Use [`compress_bound`] for an upper bound when `config` keeps the default zlib wrapper.
+/// Use [`compress_bound_with_config`] for gzip, raw deflate, or any other [`DeflateConfig`].
 ///
 /// # Example
 ///
@@ -3081,10 +3082,16 @@ pub fn compress_with_flush<'a>(
     (output_slice, return_code)
 }
 
-/// Returns the upper bound on the compressed size for an input of `source_len` bytes.
+/// Returns the upper bound on the compressed size for an input of `source_len` bytes
+/// using a zlib wrapper and the default window size.
 ///
-/// When compression has this much space available, it will never fail because of insufficient
-/// output space.
+/// This matches C `compressBound`, which sizes the destination of `compress` and `compress2`.
+/// Those functions always write a zlib wrapper, so the bound reserves 6 bytes of framing.
+/// Gzip (`window_bits` = 31) needs 18 bytes of framing; size that buffer with
+/// [`compress_bound_with_config`].
+///
+/// When compression with the default zlib wrapper has this much space available, it will never
+/// fail because of insufficient output space.
 ///
 /// # Example
 ///
@@ -3102,6 +3109,124 @@ pub fn compress_with_flush<'a>(
 /// ```
 pub const fn compress_bound(source_len: usize) -> usize {
     compress_bound_help(source_len, ZLIB_WRAPLEN)
+}
+
+/// Returns an upper bound on the size of [`compress_slice`] output for `source_len` bytes
+/// compressed with `config`.
+///
+/// [`compress_bound`] is the bound for a zlib wrapper with the default window. [`compress_slice`]
+/// also accepts raw deflate and gzip. Gzip framing is 18 bytes, so a buffer sized with
+/// [`compress_bound`] is too small and [`compress_slice`] returns [`ReturnCode::BufError`].
+///
+/// The result matches `deflateBound` after `deflateInit2` with `config`, with no preset
+/// dictionary and no custom gzip header, which is what [`compress_slice`] uses. A config
+/// that [`compress_slice`] rejects yields the same conservative zlib-wrapper bound as
+/// `deflateBound` on an uninitialized stream.
+///
+/// # Example
+///
+/// ```
+/// # use zlib_rs::*;
+/// let input = b"hello world";
+/// let config = DeflateConfig {
+///     window_bits: 31, // gzip
+///     ..DeflateConfig::default()
+/// };
+///
+/// let mut buf = vec![0u8; compress_bound_with_config(input.len(), config)];
+/// let (compressed, rc) = compress_slice(&mut buf, input, config);
+/// assert_eq!(rc, ReturnCode::Ok);
+/// assert_eq!(compressed.len(), 31);
+/// ```
+pub const fn compress_bound_with_config(source_len: usize, config: DeflateConfig) -> usize {
+    match compress_bound_params(config) {
+        Some((w_bits, level, wrap_len)) => bound_with_params(source_len, w_bits, level, wrap_len),
+        None => conservative_complen(source_len).wrapping_add(ZLIB_WRAPLEN),
+    }
+}
+
+/// `(window bits, level, wrapper length)` for a config [`compress_slice`] will accept.
+const fn compress_bound_params(config: DeflateConfig) -> Option<(u32, i32, usize)> {
+    let DeflateConfig {
+        mut level,
+        method: _,
+        mut window_bits,
+        mem_level,
+        strategy: _,
+    } = config;
+
+    if level == crate::c_api::Z_DEFAULT_COMPRESSION {
+        level = 6;
+    }
+
+    // Same wrapper selection as `init`.
+    let wrap = if window_bits < 0 {
+        if window_bits < -MAX_WBITS {
+            return None;
+        }
+        window_bits = -window_bits;
+        0
+    } else if window_bits > MAX_WBITS {
+        window_bits -= 16;
+        2
+    } else {
+        1
+    };
+
+    if mem_level < 1
+        || mem_level > MAX_MEM_LEVEL
+        || window_bits < MIN_WBITS
+        || window_bits > MAX_WBITS
+        || level < 0
+        || level > 9
+        || (window_bits == 8 && wrap != 1)
+    {
+        return None;
+    }
+
+    // A requested 256-byte window is stored as 512 bytes. See `init`.
+    if window_bits == 8 {
+        window_bits = 9;
+    }
+
+    let wrap_len = match wrap {
+        0 => 0,
+        1 => ZLIB_WRAPLEN,
+        _ => GZIP_WRAPLEN,
+    };
+
+    Some((window_bits as u32, level, wrap_len))
+}
+
+const fn conservative_complen(source_len: usize) -> usize {
+    // on windows, c_ulong is only a 32-bit integer
+    let mask = core::ffi::c_ulong::MAX as usize;
+
+    source_len
+        .wrapping_add((source_len.wrapping_add(7) & mask) >> 3)
+        .wrapping_add((source_len.wrapping_add(63) & mask) >> 6)
+        .wrapping_add(5)
+}
+
+const fn bound_with_params(source_len: usize, w_bits: u32, level: i32, wrap_len: usize) -> usize {
+    // For the default window this is a tight bound. Any other window uses the
+    // conservative expansion, and stored blocks (level 0) have their own bound.
+    // `HASH_BITS < 15` matches zlib-ng; it is constant here.
+    if w_bits != MAX_WBITS as u32 || HASH_BITS < 15 {
+        if level == 0 {
+            /* upper bound for stored blocks with length 127 (memLevel == 1) ~4% overhead plus a small constant */
+            source_len
+                .wrapping_add(source_len >> 5)
+                .wrapping_add(source_len >> 7)
+                .wrapping_add(source_len >> 11)
+                .wrapping_add(7)
+                .wrapping_add(wrap_len)
+        } else {
+            conservative_complen(source_len).wrapping_add(wrap_len)
+        }
+    } else {
+        compress_bound_help(source_len, wrap_len)
+    }
 }
 
 const fn compress_bound_help(source_len: usize, wrap_len: usize) -> usize {
@@ -3319,18 +3444,9 @@ const fn deflate_quick_overhead(x: usize) -> usize {
 /// upper bound of about 14% expansion does not seem onerous for output buffer
 /// allocation.
 pub fn bound(stream: Option<&mut DeflateStream>, source_len: usize) -> usize {
-    // on windows, c_ulong is only a 32-bit integer
-    let mask = core::ffi::c_ulong::MAX as usize;
-
-    // conservative upper bound for compressed data
-    let comp_len = source_len
-        .wrapping_add((source_len.wrapping_add(7) & mask) >> 3)
-        .wrapping_add((source_len.wrapping_add(63) & mask) >> 6)
-        .wrapping_add(5);
-
     let Some(stream) = stream else {
         // return conservative bound plus zlib wrapper
-        return comp_len.wrapping_add(6);
+        return conservative_complen(source_len).wrapping_add(ZLIB_WRAPLEN);
     };
 
     /* compute wrapper length */
@@ -3397,21 +3513,12 @@ pub fn bound(stream: Option<&mut DeflateStream>, source_len: usize) -> usize {
         }
     };
 
-    if stream.state.w_bits() != MAX_WBITS as u32 || HASH_BITS < 15 {
-        if stream.state.level == 0 {
-            /* upper bound for stored blocks with length 127 (memLevel == 1) ~4% overhead plus a small constant */
-            source_len
-                .wrapping_add(source_len >> 5)
-                .wrapping_add(source_len >> 7)
-                .wrapping_add(source_len >> 11)
-                .wrapping_add(7)
-                .wrapping_add(wrap_len)
-        } else {
-            comp_len.wrapping_add(wrap_len)
-        }
-    } else {
-        compress_bound_help(source_len, wrap_len)
-    }
+    bound_with_params(
+        source_len,
+        stream.state.w_bits(),
+        i32::from(stream.state.level),
+        wrap_len,
+    )
 }
 
 /// # Safety
@@ -3915,6 +4022,78 @@ mod test {
                 0xf5, 0x63, 0x60, 0x60, 0x3, 0x0, 0xee, 0x8a, 0x88, 0x67,
             ],
         )
+    }
+
+    #[test]
+    fn compress_slice_gzip_hello_world_fits_in_bound() {
+        let input = b"hello world";
+        let config = DeflateConfig {
+            window_bits: 31,
+            ..DeflateConfig::default()
+        };
+
+        // C `compressBound` / `compress_bound` stays the zlib-wrapper size. That
+        // buffer is too small for gzip framing, which is the report in issue 557.
+        let zlib_bound = compress_bound(input.len());
+        assert_eq!(zlib_bound, 22);
+        let mut too_small = vec![0u8; zlib_bound];
+        let (_, rc) = compress_slice(&mut too_small, input, config);
+        assert_eq!(rc, ReturnCode::BufError);
+
+        let bound = compress_bound_with_config(input.len(), config);
+        assert_eq!(bound, 34);
+        let mut output = vec![0u8; bound];
+        let (compressed, rc) = compress_slice(&mut output, input, config);
+        assert_eq!(rc, ReturnCode::Ok);
+        assert_eq!(compressed.len(), 31);
+
+        assert_eq!(
+            compress_bound_with_config(input.len(), DeflateConfig::default()),
+            compress_bound(input.len()),
+        );
+    }
+
+    #[test]
+    fn compress_bound_with_config_matches_deflate_bound() {
+        let mut configs = Vec::new();
+        for &window_bits in &[15, 8, 9, 31, 25, -15, -9] {
+            for &level in &[-1, 0, 1, 9] {
+                configs.push(DeflateConfig {
+                    level,
+                    window_bits,
+                    ..DeflateConfig::default()
+                });
+            }
+        }
+        configs.push(DeflateConfig {
+            window_bits: 31,
+            mem_level: 1,
+            level: 0,
+            ..DeflateConfig::default()
+        });
+
+        let lengths = [0usize, 1, 8, 11, 64, 4096];
+
+        for config in configs {
+            for source_len in lengths {
+                let mut stream = z_stream::default();
+                assert_eq!(init(&mut stream, config), ReturnCode::Ok, "{config:?}");
+                let stream = unsafe { DeflateStream::from_stream_mut(&mut stream) }.unwrap();
+                let from_stream = bound(Some(stream), source_len);
+                assert_eq!(
+                    compress_bound_with_config(source_len, config),
+                    from_stream,
+                    "{config:?} len {source_len}"
+                );
+                assert!(end(unsafe { stream.as_partially_init().as_maybe_uninit() }).is_ok());
+            }
+        }
+
+        let invalid = DeflateConfig {
+            window_bits: 42,
+            ..DeflateConfig::default()
+        };
+        assert_eq!(compress_bound_with_config(100, invalid), bound(None, 100));
     }
 
     #[test]
