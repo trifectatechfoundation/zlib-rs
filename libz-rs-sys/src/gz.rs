@@ -1709,6 +1709,12 @@ unsafe fn gz_write(state: &mut GzState, mut buf: *const c_void, mut len: usize) 
 // - `Ok` on success.
 // - `Err` on error.
 fn gz_zero(state: &mut GzState, mut len: usize) -> Result<(), ()> {
+    // Allocate memory if this is the first time through -- the input buffer
+    // must exist before it is zeroed below.
+    if state.input.is_null() && gz_init(state).is_err() {
+        return Err(());
+    }
+
     // Consume whatever is left in the input buffer.
     if state.stream.avail_in != 0 && gz_comp(state, Z_NO_FLUSH).is_err() {
         return Err(());
@@ -1719,12 +1725,11 @@ fn gz_zero(state: &mut GzState, mut len: usize) -> Result<(), ()> {
     while len != 0 {
         let n = Ord::min(state.in_size, len);
         if first {
-            // Safety: `state.input` is non-null here, either because it was initialized
-            // before this function was called (enabling the `state.stream.avail_in != 0`
-            // case in the check above) or because the call to `gz_comp` initialized it.
-            // All initialization paths in this module ensure that, when `state.input` is
-            // non-null, it points to `state.in_size` bytes of writable memory. Here we
-            // are writing `n` bytes, where `n` is initialized above to be <= `state.in_size`.
+            // Safety: `state.input` is non-null here because we initialized it above
+            // if it was not already initialized. All initialization paths in this module
+            // ensure that, when `state.input` is non-null, it points to `state.in_size`
+            // bytes of writable memory. Here we are writing `n` bytes, where `n` is
+            // initialized above to be <= `state.in_size`.
             unsafe { state.input.write_bytes(0u8, n) };
             first = false;
         }
@@ -1754,12 +1759,12 @@ fn gz_init(state: &mut GzState) -> Result<(), ()> {
     // ensure that we always have state.want bytes available for exclusive use
     // by gzprintf.
     let capacity = state.in_capacity();
-    state.in_size = capacity / 2;
     let Some(input) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
         // Safety: The caller confirmed the validity of state.
         unsafe { gz_error(state, Some((Z_MEM_ERROR, "out of memory"))) };
         return Err(());
     };
+    state.in_size = capacity / 2;
     state.input = input.as_ptr();
     // Note: zlib-ng fills the input buffer with zeroes here, but it's unneeded.
 
