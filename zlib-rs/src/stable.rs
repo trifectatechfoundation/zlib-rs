@@ -99,6 +99,25 @@ impl Inflate {
         self.total_out
     }
 
+    /// The decoder state that zlib reports in the `data_type` field of `z_stream` after the last
+    /// call to [`Inflate::decompress`] or [`Inflate::decompress_uninit`].
+    ///
+    /// The value is a bit field, with the same layout as in zlib:
+    ///
+    /// - `data_type & 63` is the number of unused bits in the last input byte that was consumed
+    /// - `data_type & 64` is set if the last block of the deflate stream has been seen
+    /// - `data_type & 128` is set if decoding stopped at a block boundary: right after the
+    ///   zlib or gzip header, or right after the end of a deflate block
+    /// - `data_type & 256` is set if decoding stopped in the middle of a block, while decoding
+    ///   lengths and literals or copying a stored block
+    ///
+    /// These bits are most useful after decompressing with [`InflateFlush::Block`], which makes
+    /// the decoder return at every block boundary. The bit position of that boundary in the
+    /// compressed input is then `total_in() * 8 - (data_type() & 63)`.
+    pub fn data_type(&self) -> i32 {
+        self.inner.data_type
+    }
+
     /// The error message if the previous operation failed.
     pub fn error_message(&self) -> Option<&'static str> {
         if self.inner.msg.is_null() {
@@ -650,5 +669,63 @@ mod test {
         let mut d = Deflate::new(1, true, 15);
         d.compress(&input, &mut out, DeflateFlush::NoFlush).unwrap();
         assert_eq!(d.set_level(9), Ok(Status::BufError));
+    }
+
+    /// With `InflateFlush::Block`, `data_type` marks every block boundary and gives the number of
+    /// unused bits, so the exact bit position of a boundary can be computed.
+    #[test]
+    fn data_type_reports_block_boundaries() {
+        // A zlib header, a non-final block holding `INPUT`, then the empty stored block
+        // `00 00 FF FF` that a sync flush emits.
+        let mut deflate = Deflate::new(6, true, 15);
+        let mut compressed = vec![0u8; 256];
+        let status = deflate
+            .compress(INPUT, &mut compressed, DeflateFlush::SyncFlush)
+            .unwrap();
+        assert_eq!(status, Status::Ok);
+        compressed.truncate(deflate.total_out() as usize);
+        assert!(compressed.ends_with(&[0x00, 0x00, 0xff, 0xff]));
+
+        let mut inflate = Inflate::new(true, 15);
+        let mut output = vec![0u8; 256];
+        let mut boundaries = Vec::new();
+
+        while (inflate.total_in() as usize) < compressed.len() {
+            let total_in = inflate.total_in() as usize;
+            let total_out = inflate.total_out() as usize;
+            let status = inflate
+                .decompress(
+                    &compressed[total_in..],
+                    &mut output[total_out..],
+                    InflateFlush::Block,
+                )
+                .unwrap();
+            assert_eq!(status, Status::Ok);
+
+            let data_type = inflate.data_type();
+            assert_ne!(data_type & 128, 0, "stopped outside of a block boundary");
+            assert_eq!(data_type & 64, 0, "a sync flush does not end the stream");
+
+            let unused_bits = (data_type & 63) as u64;
+            boundaries.push(inflate.total_in() * 8 - unused_bits);
+        }
+
+        assert_eq!(&output[..inflate.total_out() as usize], INPUT);
+
+        // After the 2-byte zlib header, at the start of the empty stored block, and at the end
+        // of the input.
+        assert_eq!(boundaries.len(), 3, "{boundaries:?}");
+        assert_eq!(boundaries[0], 16);
+        assert_eq!(boundaries[2], compressed.len() as u64 * 8);
+
+        // The stored block starts with the 3 header bits BFINAL = 0, BTYPE = 00 (deflate packs
+        // bits starting at the least significant bit of each byte), and `00 00 FF FF` follows on
+        // the next byte boundary.
+        let start = boundaries[1];
+        let bit = |pos: u64| (compressed[(pos / 8) as usize] >> (pos % 8)) & 1;
+        assert!((start..start + 3).all(|pos| bit(pos) == 0));
+        let len_offset = (start + 3).div_ceil(8) as usize;
+        assert_eq!(len_offset, compressed.len() - 4);
+        assert_eq!(&compressed[len_offset..], &[0x00, 0x00, 0xff, 0xff]);
     }
 }
