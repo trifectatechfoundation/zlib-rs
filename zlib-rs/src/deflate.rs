@@ -686,6 +686,14 @@ pub fn prime(stream: &mut DeflateStream, mut bits: i32, value: i32) -> ReturnCod
         return ReturnCode::BufError;
     }
 
+    let need = (state.bit_writer.bits_valid as usize + bits as usize) >> 3;
+    if state.bit_writer.pending.remaining() < need {
+        if state.bit_writer.pending.capacity() - state.bit_writer.pending.pending < need {
+            return ReturnCode::BufError;
+        }
+        state.bit_writer.pending.compact();
+    }
+
     let mut put;
 
     loop {
@@ -909,7 +917,17 @@ pub fn reset_keep(stream: &mut DeflateStreamPartiallyInit) -> ReturnCode {
 
     state.last_flush = -2;
 
+    // Retain the hash work done for level 0.
+    let matches = if state.level == 0 { state.matches } else { 0 };
     state.zng_tr_init();
+    state.matches = matches;
+
+    // Keep the window and the hash, but drop what was left unfinished.
+    state.block_start = state.strstart as isize;
+    state.block_open = 0;
+    state.lookahead = 0;
+    state.prev_length = 0;
+    state.match_available = false;
 
     ReturnCode::Ok
 }
@@ -919,6 +937,7 @@ fn lm_init(state: &mut State) {
 
     // zlib uses CLEAR_HASH here
     state.head.as_mut_slice().fill(0);
+    state.matches = 0;
 
     // Set the default configuration parameters:
     lm_set_level(state, state.level);
@@ -4444,6 +4463,101 @@ mod test {
         ];
 
         fuzz_based_test(&input, config, &expected);
+    }
+
+    #[test]
+    fn prime_pending_capacity() {
+        let mut stream = z_stream::default();
+        let config = DeflateConfig {
+            level: 6,
+            method: Method::Deflated,
+            window_bits: -15,
+            mem_level: 1,
+            strategy: Strategy::Default,
+        };
+        assert_eq!(init(&mut stream, config), ReturnCode::Ok);
+
+        let deflate_stream = unsafe { DeflateStream::from_stream_mut(&mut stream) }.unwrap();
+
+        // mem_level = 1 => lit_bufsize = 128 => pending capacity = 512 bytes = 256 * 2 bytes.
+        for _ in 0..256 {
+            assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::Ok);
+        }
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::BufError);
+
+        // Partially flush 4 bytes from pending; compacting should allow 2 more 16-bit primes.
+        let mut out = [0u8; 4];
+        deflate_stream.next_out = out.as_mut_ptr();
+        deflate_stream.avail_out = out.len() as _;
+        assert_eq!(
+            deflate(deflate_stream, DeflateFlush::NoFlush),
+            ReturnCode::Ok
+        );
+        assert_eq!(deflate_stream.avail_out, 0);
+
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::Ok);
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::Ok);
+        assert_eq!(prime(deflate_stream, 16, 0), ReturnCode::BufError);
+
+        assert_eq!(end(&mut MaybeUninit::new(stream)), ReturnCode::Ok);
+    }
+
+    #[test]
+    fn reset_keep_mid_stream() {
+        for level in [1, 6] {
+            let mut stream = z_stream::default();
+            let config = DeflateConfig {
+                level,
+                method: Method::Deflated,
+                window_bits: -15,
+                mem_level: 8,
+                strategy: Strategy::Default,
+            };
+            assert_eq!(init(&mut stream, config), ReturnCode::Ok);
+
+            let input_a = [b'A'; 1000];
+            let input_b = [b'B'; 100];
+            let mut compressed = [0u8; 2048];
+
+            let deflate_stream = unsafe { DeflateStream::from_stream_mut(&mut stream) }.unwrap();
+            deflate_stream.next_in = input_a.as_ptr() as *mut u8;
+            deflate_stream.avail_in = input_a.len() as _;
+            deflate_stream.next_out = compressed.as_mut_ptr();
+            deflate_stream.avail_out = compressed.len() as _;
+            assert_eq!(
+                deflate(deflate_stream, DeflateFlush::NoFlush),
+                ReturnCode::Ok
+            );
+
+            let partial =
+                unsafe { DeflateStreamPartiallyInit::from_stream_mut(&mut stream) }.unwrap();
+            assert_eq!(reset_keep(partial), ReturnCode::Ok);
+
+            let deflate_stream = unsafe { DeflateStream::from_stream_mut(&mut stream) }.unwrap();
+            deflate_stream.next_in = input_b.as_ptr() as *mut u8;
+            deflate_stream.avail_in = input_b.len() as _;
+            deflate_stream.next_out = compressed.as_mut_ptr();
+            deflate_stream.avail_out = compressed.len() as _;
+            assert_eq!(
+                deflate(deflate_stream, DeflateFlush::Finish),
+                ReturnCode::StreamEnd
+            );
+            let compressed_len = deflate_stream.total_out as usize;
+
+            assert_eq!(end(&mut MaybeUninit::new(stream)), ReturnCode::Ok);
+
+            let mut decompressed = [0u8; 512];
+            let (out, err) = decompress_slice(
+                &mut decompressed,
+                &compressed[..compressed_len],
+                InflateConfig { window_bits: -15 },
+            );
+            assert_eq!(err, ReturnCode::Ok, "level {level} failed to decompress");
+            assert_eq!(
+                out, &input_b,
+                "level {level} produced wrong decompressed bytes"
+            );
+        }
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

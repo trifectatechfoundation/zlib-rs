@@ -36,6 +36,16 @@ impl<'a> Pending<'a> {
         self.buf.len()
     }
 
+    /// Move partially flushed pending output to the start of the buffer.
+    pub(crate) fn compact(&mut self) {
+        if self.out != 0 {
+            self.buf
+                .as_mut_slice()
+                .copy_within(self.out..self.out + self.pending, 0);
+            self.out = 0;
+        }
+    }
+
     #[inline(always)]
     #[track_caller]
     /// Mark a number of pending bytes as no longer pending
