@@ -2782,7 +2782,7 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
             if !gzhead.name.is_null() {
                 // SAFETY: user satisfies precondition that gzhead.name is a C string.
                 let gzhead_name = unsafe { CStr::from_ptr(gzhead.name.cast()) };
-                let bytes = gzhead_name.to_bytes_with_nul();
+                let bytes = &gzhead_name.to_bytes_with_nul()[stream.state.gzindex..];
                 if let ControlFlow::Break(err) = flush_bytes(stream, bytes) {
                     return err;
                 }
@@ -2796,7 +2796,7 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
             if !gzhead.comment.is_null() {
                 // SAFETY: user satisfies precondition that gzhead.name is a C string.
                 let gzhead_comment = unsafe { CStr::from_ptr(gzhead.comment.cast()) };
-                let bytes = gzhead_comment.to_bytes_with_nul();
+                let bytes = &gzhead_comment.to_bytes_with_nul()[stream.state.gzindex..];
                 if let ControlFlow::Break(err) = flush_bytes(stream, bytes) {
                     return err;
                 }
