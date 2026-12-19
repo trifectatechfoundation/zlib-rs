@@ -3347,6 +3347,69 @@ fn sync_total_in_wraps() {
 }
 
 #[test]
+fn sync_keeps_counting_total_out() {
+    // 1000 bytes, with a full flush after the first 500 to create a sync point.
+    let input: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let mut compressed = [0u8; 4096];
+
+    let compressed_len = unsafe {
+        let mut stream = MaybeUninit::<libz_rs_sys::z_stream>::zeroed();
+        let err = libz_rs_sys::deflateInit_(stream.as_mut_ptr(), 6, VERSION, STREAM_SIZE);
+        assert_eq!(err, Z_OK);
+
+        let stream = stream.assume_init_mut();
+        stream.next_out = compressed.as_mut_ptr();
+        stream.avail_out = compressed.len() as _;
+
+        stream.next_in = input.as_ptr() as *mut u8;
+        stream.avail_in = 500;
+        let err = libz_rs_sys::deflate(stream, libz_rs_sys::Z_FULL_FLUSH);
+        assert_eq!(err, Z_OK);
+
+        stream.avail_in = 500;
+        let err = libz_rs_sys::deflate(stream, libz_rs_sys::Z_FINISH);
+        assert_eq!(err, Z_STREAM_END);
+
+        let compressed_len = stream.total_out as usize;
+        assert_eq!(libz_rs_sys::deflateEnd(stream), Z_OK);
+        compressed_len
+    };
+
+    assert_eq_rs_ng!({
+        let mut output = [0u8; 4096];
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+        assert_eq!(
+            inflateInit_(stream.as_mut_ptr(), VERSION, STREAM_SIZE),
+            Z_OK
+        );
+
+        let stream = stream.assume_init_mut();
+        stream.next_in = compressed.as_ptr() as *mut u8;
+        stream.avail_in = compressed_len as _;
+
+        // Decompress only 100 bytes of the first half, then skip to the sync point.
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = 100;
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_OK);
+        assert_eq!(stream.total_out, 100);
+
+        assert_eq!(inflateSync(stream), Z_OK);
+        assert_eq!(stream.total_out, 100);
+
+        // The second half is counted on top of the output from before the sync.
+        stream.next_out = output.as_mut_ptr();
+        stream.avail_out = output.len() as _;
+        assert_eq!(inflate(stream, Z_NO_FLUSH), Z_STREAM_END);
+        assert_eq!(stream.avail_out as usize, output.len() - 500);
+        assert_eq!(&output[..500], &input[500..]);
+        assert_eq!(stream.total_in, compressed_len as c_ulong);
+        assert_eq!(stream.total_out, 600);
+
+        assert_eq!(inflateEnd(stream), Z_OK);
+    });
+}
+
+#[test]
 fn mark_includes_distance_bits_when_match_awaits_output() {
     let mut input = [0x73u8, 0x04, 0x02, 0x00];
     let mut output = [0u8; 2];
