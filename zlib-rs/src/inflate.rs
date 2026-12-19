@@ -2544,7 +2544,10 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
 
     stream.total_in = stream.total_in.wrapping_add(in_read as z_size);
     state.total = state.total.wrapping_add(out_written);
-    stream.total_out = state.total as _;
+    // Like zlib, keep `total_out` separate from `state.total`, which `sync` resets. `out_written`
+    // leaves out output that `Mode::Check` already added to `state.total`, so count all output
+    // written by this call.
+    stream.total_out = stream.total_out.wrapping_add(state.writer.len() as z_size);
 
     stream.avail_in = state.bit_reader.bytes_remaining() as u32;
     stream.next_in = state.bit_reader.as_ptr() as *mut u8;
@@ -2920,6 +2923,7 @@ mod tests {
         let stream = unsafe { InflateStream::from_stream_mut(&mut stream) }.unwrap();
         let start = usize::MAX - 10;
         stream.state.total = start;
+        stream.total_out = start as _;
 
         let mut output = [0u8; 64];
         stream.next_in = COMPRESSED.as_ptr() as *mut u8;
