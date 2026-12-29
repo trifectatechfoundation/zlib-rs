@@ -2260,6 +2260,7 @@ fn gen_codes(tree: &mut [Value], max_code: usize, bl_count: &[u16]) {
 
     trace!("\ngen_codes: max_code {max_code} ");
 
+    #[allow(clippy::needless_range_loop)]
     for n in 0..=max_code {
         let len = tree[n].len();
         if len == 0 {
@@ -2271,6 +2272,7 @@ fn gen_codes(tree: &mut [Value], max_code: usize, bl_count: &[u16]) {
         *tree[n].code_mut() = next_code[len as usize].reverse_bits() >> (16 - len);
         next_code[len as usize] += 1;
 
+        #[cfg(feature = "ZLIB_DEBUG")]
         if tree != self::trees_tbl::STATIC_LTREE.as_slice() {
             trace!(
                 "\nn {:>3} {} l {:>2} c {:>4x} ({:x}) ",
