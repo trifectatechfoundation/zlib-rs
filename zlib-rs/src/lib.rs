@@ -119,7 +119,8 @@ pub(crate) const CRC32_INITIAL_VALUE: u32 = 0;
 ///
 /// # Safety
 ///
-/// Every bit pattern of `size_of::<T>()` bytes must be a valid `T`.
+/// Every bit pattern of `size_of::<T>()` bytes must be a valid `T`, and `T` must not
+/// contain an `UnsafeCell`, since its values are read through a shared borrow of `bytes`.
 #[inline(always)]
 #[allow(unused)]
 pub(crate) unsafe fn split_aligned<T>(bytes: &[u8]) -> (&[u8], &[T], &[u8]) {
@@ -138,7 +139,8 @@ pub(crate) unsafe fn split_aligned<T>(bytes: &[u8]) -> (&[u8], &[T], &[u8]) {
         // SAFETY: `count > 0` implies `distance < bytes.len()`, so `middle.as_ptr()`
         // is aligned to `align_of::<T>()` and points to `count * size_of::<T>()`
         // initialized bytes within `bytes`. By the caller's precondition, any bit
-        // pattern of `size_of::<T>()` bytes is a valid `T`.
+        // pattern of `size_of::<T>()` bytes is a valid `T`, and `T` has no interior
+        // mutability.
         unsafe { core::slice::from_raw_parts(middle.as_ptr().cast::<T>(), count) }
     };
     (prefix, middle, suffix)
