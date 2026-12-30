@@ -79,7 +79,7 @@ unsafe fn adler32_avx2_help(adler: u32, src: &[u8]) -> u32 {
     }
 
     // SAFETY: [u8; 32] safely transmutes into __m256i.
-    let (before, middle, after) = unsafe { src.align_to::<__m256i>() };
+    let (before, middle, after) = unsafe { crate::split_aligned::<__m256i>(src) };
 
     let mut adler1 = (adler >> 16) & 0xffff;
     let mut adler0 = adler & 0xffff;
