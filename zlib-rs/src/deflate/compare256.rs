@@ -22,8 +22,8 @@ pub fn compare256_quick_slice(src0: &[u8], src1: &[u8]) -> usize {
     let src1 = first_chunk::<_, 256>(src1).unwrap();
 
     // `neon::compare256` only returns after comparing 64 bytes, so check the first 16 here.
-    let a = u128::from_ne_bytes(*first_chunk(src0).unwrap());
-    let b = u128::from_ne_bytes(*first_chunk(src1).unwrap());
+    let a = u128::from_le_bytes(*first_chunk(src0).unwrap());
+    let b = u128::from_le_bytes(*first_chunk(src1).unwrap());
 
     let diff = a ^ b;
     if diff != 0 {
@@ -70,6 +70,21 @@ fn compare256(src0: &[u8; 256], src1: &[u8; 256]) -> usize {
 
 pub fn compare256_rle_slice(byte: u8, src: &[u8]) -> usize {
     rust::compare256_rle(byte, src)
+}
+
+#[test]
+fn test_compare256_quick_slice() {
+    let str1 = [b'a'; MAX_COMPARE_SIZE];
+    let mut str2 = [b'a'; MAX_COMPARE_SIZE];
+
+    for i in 0..str1.len() {
+        str2[i] = 0;
+
+        let match_len = compare256_quick_slice(&str1, &str2);
+        assert_eq!(match_len, i);
+
+        str2[i] = b'a';
+    }
 }
 
 #[inline]
