@@ -214,6 +214,9 @@ pub unsafe extern "C" fn crc32(crc: c_ulong, buf: *const Bytef, len: uInt) -> c_
 /// ```
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine))]
 pub extern "C" fn crc32_combine(crc1: c_ulong, crc2: c_ulong, len2: z_off_t) -> c_ulong {
+    if len2 < 0 {
+        return 0;
+    }
     zlib_rs::crc32::crc32_combine(crc1 as u32, crc2 as u32, len2 as u64) as c_ulong
 }
 
@@ -246,6 +249,9 @@ pub extern "C" fn crc32_combine(crc1: c_ulong, crc2: c_ulong, len2: z_off_t) -> 
 /// ```
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine64))]
 pub extern "C" fn crc32_combine64(crc1: c_ulong, crc2: c_ulong, len2: z_off64_t) -> c_ulong {
+    if len2 < 0 {
+        return 0;
+    }
     zlib_rs::crc32::crc32_combine(crc1 as u32, crc2 as u32, len2 as u64) as c_ulong
 }
 
@@ -256,18 +262,22 @@ pub extern "C" fn get_crc_table() -> *const [u32; 256] {
 }
 
 /// Return the operator corresponding to length `len2`, to be used with
-/// [`crc32_combine_op`]. `len2` must be non-negative.
+/// [`crc32_combine_op`]. `len2` must be non-negative, otherwise zero is returned.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine_gen64))]
 pub const extern "C" fn crc32_combine_gen64(len2: z_off64_t) -> c_ulong {
-    debug_assert!(len2 >= 0, "`len2` must be non-negative");
+    if len2 < 0 {
+        return 0;
+    }
     zlib_rs::crc32::crc32_combine_gen(len2 as u64) as c_ulong
 }
 
 /// Return the operator corresponding to length `len2`, to be used with
-/// [`crc32_combine_op`]. `len2` must be non-negative.
+/// [`crc32_combine_op`]. `len2` must be non-negative, otherwise zero is returned.
 #[cfg_attr(feature = "export-symbols", export_name = prefix!(crc32_combine_gen))]
 pub const extern "C" fn crc32_combine_gen(len2: z_off_t) -> c_ulong {
-    debug_assert!(len2 >= 0, "`len2` must be non-negative");
+    if len2 < 0 {
+        return 0;
+    }
     zlib_rs::crc32::crc32_combine_gen(len2 as u64) as c_ulong
 }
 
