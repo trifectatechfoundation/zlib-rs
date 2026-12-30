@@ -40,7 +40,7 @@ fn longest_match_help<const SLOW: bool>(
 
     macro_rules! goto_next_in_chain {
         () => {
-            chain_length -= 1;
+            chain_length = chain_length.wrapping_sub(1);
             if chain_length > 0 {
                 cur_match = prev[cur_match as usize & wmask];
 

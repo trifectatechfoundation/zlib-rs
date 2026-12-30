@@ -519,6 +519,40 @@ fn test_deflate_tune() {
 }
 
 #[test]
+fn deflate_tune_short_chain() {
+    let input: Vec<u8> = (0..4096u32)
+        .map(|i| b"abcab"[(i * 7 % 5) as usize] ^ (i % 13 == 0) as u8)
+        .collect();
+
+    for level in 1..=9 {
+        for (good_length, max_chain) in [(4, 0), (0, 1), (0, 3)] {
+            assert_eq_rs_ng!({
+                let mut output = [0u8; 8192];
+                let mut stream = MaybeUninit::<z_stream>::zeroed();
+
+                assert_eq!(
+                    deflateInit_(stream.as_mut_ptr(), level, VERSION, STREAM_SIZE),
+                    Z_OK
+                );
+                let stream = stream.assume_init_mut();
+                assert_eq!(deflateTune(stream, good_length, 16, 128, max_chain), Z_OK);
+
+                stream.next_in = input.as_ptr() as *mut u8;
+                stream.avail_in = input.len() as _;
+                stream.next_out = output.as_mut_ptr();
+                stream.avail_out = output.len() as _;
+
+                assert_eq!(deflate(stream, Z_FINISH), Z_STREAM_END);
+                let total_out = stream.total_out as usize;
+                assert_eq!(deflateEnd(stream), Z_OK);
+
+                output[..total_out].to_vec()
+            });
+        }
+    }
+}
+
+#[test]
 fn deflate_medium_fizzle_bug() {
     const EXPECTED: &[u8] = &[
         120, 156, 99, 96, 128, 3, 73, 6, 26, 3, 71, 218, 2, 28, 182, 214, 17, 225, 50, 85, 100, 14,
