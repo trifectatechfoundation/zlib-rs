@@ -110,6 +110,42 @@ pub(crate) const ADLER32_INITIAL_VALUE: usize = 1;
 /// initial crc-32 hash value
 pub(crate) const CRC32_INITIAL_VALUE: u32 = 0;
 
+/// Split `bytes` into an unaligned prefix, a maximal aligned middle slice of `T`,
+/// and a trailing suffix shorter than `size_of::<T>()`.
+///
+/// Unlike [`slice::align_to`], the prefix is guaranteed to have length strictly
+/// less than `align_of::<T>()` (or all of `bytes` when `bytes` ends before the
+/// next aligned address), and `middle` starts at the first aligned address.
+///
+/// # Safety
+///
+/// Every bit pattern of `size_of::<T>()` bytes must be a valid `T`, and `T` must not
+/// contain an `UnsafeCell`, since its values are read through a shared borrow of `bytes`.
+#[inline(always)]
+#[allow(unused)]
+pub(crate) unsafe fn split_aligned<T>(bytes: &[u8]) -> (&[u8], &[T], &[u8]) {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    debug_assert!(size > 0);
+    debug_assert!(align.is_power_of_two());
+
+    let distance = (bytes.as_ptr() as usize).wrapping_neg() & (align - 1);
+    let (prefix, rest) = bytes.split_at(distance.min(bytes.len()));
+    let count = rest.len() / size;
+    let (middle, suffix) = rest.split_at(count * size);
+    let middle = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: `count > 0` implies `distance < bytes.len()`, so `middle.as_ptr()`
+        // is aligned to `align_of::<T>()` and points to `count * size_of::<T>()`
+        // initialized bytes within `bytes`. By the caller's precondition, any bit
+        // pattern of `size_of::<T>()` bytes is a valid `T`, and `T` has no interior
+        // mutability.
+        unsafe { core::slice::from_raw_parts(middle.as_ptr().cast::<T>(), count) }
+    };
+    (prefix, middle, suffix)
+}
+
 pub(crate) const DEF_WBITS: i32 = MAX_WBITS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -293,5 +329,85 @@ impl ReturnCode {
 
     pub fn is_err(&self) -> bool {
         (*self as i32) < 0
+    }
+}
+
+#[cfg(test)]
+mod split_aligned_tests {
+    use super::split_aligned;
+
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct Align16([u8; 16]);
+
+    #[repr(C, align(32))]
+    #[derive(Clone, Copy)]
+    struct Align32([u8; 32]);
+
+    fn check_split<T: Copy>(buf: &[u8]) {
+        let size = core::mem::size_of::<T>();
+        let align = core::mem::align_of::<T>();
+
+        for offset in 0..=align.min(buf.len()) {
+            for len in 0..=(buf.len() - offset).min(size * 3 + align) {
+                let slice = &buf[offset..offset + len];
+                let (prefix, middle, suffix) = unsafe { split_aligned::<T>(slice) };
+
+                assert!(prefix.len() < align || prefix.len() == slice.len());
+                assert!(suffix.len() < size);
+                assert_eq!(
+                    prefix.len() + core::mem::size_of_val(middle) + suffix.len(),
+                    slice.len()
+                );
+
+                let expected_prefix =
+                    ((slice.as_ptr() as usize).wrapping_neg() & (align - 1)).min(slice.len());
+                assert_eq!(prefix.len(), expected_prefix);
+
+                if !middle.is_empty() {
+                    assert_eq!((middle.as_ptr() as usize) % align, 0);
+                }
+                if prefix.len() < slice.len() {
+                    assert_eq!((slice[prefix.len()..].as_ptr() as usize) % align, 0);
+                }
+
+                // Reconstruct and verify exact byte equivalence.
+                let mut reconstructed = alloc::vec::Vec::with_capacity(slice.len());
+                reconstructed.extend_from_slice(prefix);
+                let middle_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        middle.as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(middle),
+                    )
+                };
+                reconstructed.extend_from_slice(middle_bytes);
+                reconstructed.extend_from_slice(suffix);
+                assert_eq!(reconstructed.as_slice(), slice);
+            }
+        }
+    }
+
+    #[test]
+    fn split_aligned_all_offsets_and_lengths() {
+        #[repr(C, align(64))]
+        struct AlignedBuf([u8; 192]);
+
+        let mut buf = AlignedBuf([0u8; 192]);
+        for (i, b) in buf.0.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+
+        check_split::<u16>(&buf.0);
+        check_split::<u32>(&buf.0);
+        check_split::<Align16>(&buf.0);
+        check_split::<Align32>(&buf.0);
+    }
+
+    #[test]
+    fn split_aligned_empty() {
+        let (p, m, s) = unsafe { split_aligned::<Align32>(&[]) };
+        assert!(p.is_empty());
+        assert!(m.is_empty());
+        assert!(s.is_empty());
     }
 }

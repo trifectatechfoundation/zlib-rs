@@ -244,7 +244,7 @@ mod test {
         // At least 31 bytes, first clause of assert! in pclmulqdq.rs:252
         let buf = [0u8; 31 + 16];
 
-        // Force the buffer to be unaligned, such that align_to produces a 1 byte prefix, so that
+        // Force the buffer to be unaligned, such that split_aligned produces a 1 byte prefix, so that
         // we hit `before.len() < 4` of pclmulqdq.rs:287 and load an extra m128.
         let base = buf.as_ptr() as usize;
         let skip = (15usize.wrapping_sub(base % 16)) & 0xF;

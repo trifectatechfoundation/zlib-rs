@@ -271,8 +271,8 @@ impl Accumulator {
                 dst[..src.len()].copy_from_slice(&partial_buf.0[..src.len()]);
             }
         } else {
-            // SAFETY: [u8; 16] can safely transmute into _m128i.
-            let (before, _, _) = unsafe { src.align_to::<__m128i>() };
+            // SAFETY: [u8; 16] can safely transmute into __m128i.
+            let (before, _, _) = unsafe { crate::split_aligned::<__m128i>(src) };
 
             #[allow(unused_unsafe)] // because target features 1.1
             if !before.is_empty() {
