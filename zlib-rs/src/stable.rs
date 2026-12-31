@@ -543,6 +543,73 @@ mod test {
     }
 
     #[test]
+    fn deflate_reset_with_dictionary_matches_fresh() {
+        const DICTIONARY: &[u8] = b"-abcxyz0123456789 abc";
+        const INPUT: &[u8] = b"abcxyz0123456789";
+
+        fn compress(deflate: &mut Deflate) -> Vec<u8> {
+            let mut output = vec![0u8; 256];
+
+            deflate.set_dictionary(DICTIONARY).unwrap();
+            let status = deflate
+                .compress(INPUT, &mut output, DeflateFlush::Finish)
+                .unwrap();
+
+            assert_eq!(status, Status::StreamEnd);
+            output.truncate(deflate.total_out() as usize);
+
+            output
+        }
+
+        for level in 0..=9 {
+            let expected = compress(&mut Deflate::new(level, false, 15));
+
+            // The stale byte after the dictionary completes `abcx`, which also occurs in the input.
+            let mut deflate = Deflate::new(level, false, 15);
+            let mut output = vec![0u8; 256];
+            deflate
+                .compress(&[b'x'; 64], &mut output, DeflateFlush::Finish)
+                .unwrap();
+            deflate.reset();
+
+            assert_eq!(compress(&mut deflate), expected, "level {level}");
+        }
+    }
+
+    #[test]
+    fn deflate_reset_with_sync_flush_matches_fresh() {
+        const PREVIOUS: &[u8] = b"bbbaabbabbbaababaaabbaabaabbaaaababbbaaaa";
+        const PARTS: [&[u8]; 2] = [
+            b"baaaaaaaaabbbabbbababbbaabbaaaab",
+            b"babbbaabbabaaabbbababababbaabbbabbaabbaabbbbbbaaaaab",
+        ];
+
+        fn compress(deflate: &mut Deflate, parts: &[&[u8]]) -> Vec<u8> {
+            let mut output = vec![0u8; 256];
+
+            for part in parts {
+                let start = deflate.total_out() as usize;
+                deflate
+                    .compress(part, &mut output[start..], DeflateFlush::SyncFlush)
+                    .unwrap();
+            }
+            output.truncate(deflate.total_out() as usize);
+
+            output
+        }
+
+        for level in 0..=9 {
+            let expected = compress(&mut Deflate::new(level, false, 15), &PARTS);
+
+            let mut deflate = Deflate::new(level, false, 15);
+            compress(&mut deflate, &[PREVIOUS]);
+            deflate.reset();
+
+            assert_eq!(compress(&mut deflate, &PARTS), expected, "level {level}");
+        }
+    }
+
+    #[test]
     fn reuse_after_error() {
         let mut compressed = compress(INPUT);
         let last = compressed.len() - 1;

@@ -543,7 +543,14 @@ pub fn init(stream: &mut z_stream, config: DeflateConfig) -> ReturnCode {
         return ReturnCode::StreamError;
     };
 
-    reset(stream)
+    // Unlike `reset`, this does not need to clear the window and `prev`: they were just zeroed.
+    let ret = reset_keep(stream);
+
+    if ret == ReturnCode::Ok {
+        lm_init(stream.state);
+    }
+
+    ret
 }
 
 pub fn params(stream: &mut DeflateStream, level: i32, strategy: Strategy) -> ReturnCode {
@@ -875,6 +882,12 @@ pub fn reset(stream: &mut DeflateStreamPartiallyInit) -> ReturnCode {
     let ret = reset_keep(stream);
 
     if ret == ReturnCode::Ok {
+        // Matching can read a few window bytes past the end of the input, and `prev` entries of
+        // positions that were not inserted. Clear both, so that the output does not depend on the
+        // previous stream.
+        stream.state.window.filled_mut().fill(0);
+        stream.state.prev.as_mut_slice().fill(0);
+
         lm_init(stream.state);
     }
 
