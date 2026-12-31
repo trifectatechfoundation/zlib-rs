@@ -61,6 +61,10 @@ This flag gives around a 10% boost when the input arrives in chunks of 16 bytes,
 
 This project is heavily based on the [zlib](https://github.com/madler/zlib) and [zlib-ng] projects.
 
+When porting a change, credit the original author and link the upstream commit in
+the commit message. For example, [#423](https://github.com/trifectatechfoundation/zlib-rs/pull/423)
+ported [Dead2’s change to the medium compression strategy](https://github.com/zlib-ng/zlib-ng/commit/3f92068b5d4bbcd3ce6ed280262cf6b373ab0beb).
+
 ## About
 
 zlib-rs is part of Trifecta Tech Foundation's [Data compression initiative](https://trifectatech.org/initiatives/data-compression/).
