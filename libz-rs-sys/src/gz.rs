@@ -1681,21 +1681,28 @@ unsafe fn gz_write(state: &mut GzState, mut buf: *const c_void, mut len: usize) 
         // Directly compress user buffer to file.
         // Note: For this operation, we temporarily break the invariant that
         // `state.stream.next_in` points to somewhere in the `state.input` buffer.
-        let save_next_in = state.stream.next_in;
         state.stream.next_in = buf.cast::<_>();
+        let mut res = Ok(());
         loop {
             let n = Ord::min(len, c_uint::MAX as usize) as c_uint;
             state.stream.avail_in = n;
             state.pos += n as i64;
             if gz_comp(state, Z_NO_FLUSH).is_err() {
-                return 0;
+                res = Err(());
+                break;
             }
             len -= n as usize;
             if len == 0 {
                 break;
             }
         }
-        state.stream.next_in = save_next_in;
+        // Restore the invariant on every exit so `state` never retains the caller's pointer.
+        state.pos -= state.stream.avail_in as i64;
+        state.stream.avail_in = 0;
+        state.stream.next_in = state.input;
+        if res.is_err() {
+            return 0;
+        }
     }
 
     // Input was all buffered or compressed.
@@ -3344,5 +3351,47 @@ mod tests {
         assert_eq!(unsafe { gzbuffer(file, 1024) }, -1);
         assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().want }, 8);
         assert_eq!(unsafe { gzclose(file) }, Z_OK);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "lseek is not implemented"
+    )]
+    fn test_gz_write_zero_copy_error_restores_state() {
+        for mode in [c!(b"wT\0"), c!(b"w\0"), c!(b"w0\0")] {
+            // Use an invalid fd so libc::write fails with EBADF.
+            let file = unsafe { gzdopen(-2, mode) };
+            assert!(!file.is_null());
+            assert_eq!(unsafe { gzbuffer(file, 8) }, 0);
+
+            {
+                let data = Box::new([b'A'; 64]);
+                assert_eq!(
+                    unsafe { gzwrite(file, data.as_ptr().cast::<c_void>(), data.len() as c_uint) },
+                    0
+                );
+            }
+
+            // After a failed large write, GzState must not retain the caller's pointer
+            // or leave non-zero avail_in pointing at it.
+            let state = unsafe { file.cast::<GzState>().as_ref().unwrap() };
+            assert_eq!(state.err, Z_ERRNO);
+            assert_eq!(state.stream.avail_in, 0);
+            assert_eq!(state.stream.next_in, state.input);
+            assert_eq!(unsafe { state.input_len() }, 0);
+            assert_eq!(state.pos, 0);
+
+            // Clearing the error and writing small inputs should buffer into `state.input`.
+            unsafe { gzclearerr(file) };
+            assert_eq!(unsafe { gzputc(file, b'x' as c_int) }, b'x' as c_int);
+            assert_eq!(
+                unsafe { gzwrite(file, b"yz".as_ptr().cast::<c_void>(), 2) },
+                2
+            );
+            assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().pos }, 3);
+
+            assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+        }
     }
 }

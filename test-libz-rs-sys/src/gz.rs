@@ -1,7 +1,7 @@
 use libz_rs_sys::{
     gzFile_s, gzbuffer, gzclearerr, gzclose, gzclose_r, gzclose_w, gzdirect, gzdopen, gzerror,
     gzflush, gzfread, gzfwrite, gzgetc, gzgetc_, gzgets, gzoffset, gzopen, gzopen64, gzputc,
-    gzputs, gzread, gzrewind, gzseek, gzsetparams, gztell, gzungetc, gzwrite,
+    gzputs, gzread, gzrewind, gzseek, gzsetparams, gztell, gzungetc, gzwrite, z_off_t,
 };
 use zlib_rs::c_api::*;
 
@@ -640,6 +640,263 @@ fn gzwrite_error() {
     assert!(!unsafe { gzerror(file, &mut err as *mut c_int) }.is_null());
     assert_eq!(err, Z_DATA_ERROR);
     assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+}
+
+#[test]
+fn gzwrite_zero_copy_io_error_recovery() {
+    let ro_path = CString::new(crate_path("src/test-data/text.gz")).unwrap();
+
+    for mode in ["wT", "w"] {
+        let cmode = CString::new(mode).unwrap();
+
+        // Case 1: failed large gzwrite -> drop caller buffer -> immediate gzclose.
+        let fd = unsafe { libc::open(ro_path.as_ptr(), binary_mode(libc::O_RDONLY)) };
+        assert_ne!(fd, -1);
+        let file = unsafe { gzdopen(fd, cmode.as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, 8) }, 0);
+
+        {
+            let data = Box::new([b'A'; 64]);
+            assert_eq!(
+                unsafe { gzwrite(file, data.as_ptr().cast::<c_void>(), data.len() as c_uint) },
+                0
+            );
+        }
+        let mut err = Z_OK;
+        assert!(!unsafe { gzerror(file, &mut err as *mut c_int) }.is_null());
+        assert_eq!(err, Z_ERRNO);
+        assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+
+        // Case 2 (Unix): failed large write -> drop caller buffer -> make fd writable
+        // again via dup2 -> immediate gzclose (without gzclearerr). Must not read freed buffer.
+        #[cfg(unix)]
+        {
+            let temp_dir = tempfile::TempDir::new_in(temp_base()).unwrap();
+            let out_path = path(temp_dir.path(), &format!("closed_after_error_{mode}"));
+            let c_out_path = CString::new(out_path.as_str()).unwrap();
+
+            let fd = unsafe { libc::open(ro_path.as_ptr(), binary_mode(libc::O_RDONLY)) };
+            assert_ne!(fd, -1);
+            let writable_fd = unsafe {
+                libc::open(
+                    c_out_path.as_ptr(),
+                    binary_mode(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
+                    0o666,
+                )
+            };
+            assert_ne!(writable_fd, -1);
+
+            let file = unsafe { gzdopen(fd, cmode.as_ptr()) };
+            assert!(!file.is_null());
+            assert_eq!(unsafe { gzbuffer(file, 8) }, 0);
+
+            {
+                let data = Box::new([b'A'; 64]);
+                assert_eq!(
+                    unsafe { gzwrite(file, data.as_ptr().cast::<c_void>(), data.len() as c_uint) },
+                    0
+                );
+            }
+
+            assert_eq!(unsafe { libc::dup2(writable_fd, fd) }, fd);
+            assert_eq!(unsafe { libc::close(writable_fd) }, 0);
+
+            assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+            let reader =
+                unsafe { gzopen(c_out_path.as_ptr(), CString::new("r").unwrap().as_ptr()) };
+            assert!(!reader.is_null());
+            let mut read_buf = [0u8; 32];
+            let n = unsafe {
+                gzread(
+                    reader,
+                    read_buf.as_mut_ptr().cast::<c_void>(),
+                    read_buf.len() as c_uint,
+                )
+            };
+            assert_eq!(n, 0);
+            assert_eq!(unsafe { gzclose(reader) }, Z_OK);
+        }
+
+        // Case 3: failed large gzwrite -> drop caller buffer -> gzclearerr ->
+        // gzputc, small gzwrite, and gzclose.
+        let fd = unsafe { libc::open(ro_path.as_ptr(), binary_mode(libc::O_RDONLY)) };
+        assert_ne!(fd, -1);
+        let file = unsafe { gzdopen(fd, cmode.as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, 8) }, 0);
+
+        {
+            let data = Box::new([b'B'; 64]);
+            assert_eq!(
+                unsafe { gzwrite(file, data.as_ptr().cast::<c_void>(), data.len() as c_uint) },
+                0
+            );
+        }
+        let mut err = Z_OK;
+        assert!(!unsafe { gzerror(file, &mut err as *mut c_int) }.is_null());
+        assert_eq!(err, Z_ERRNO);
+
+        unsafe { gzclearerr(file) };
+        let pos_after_error = unsafe { gztell(file) };
+        assert_eq!(pos_after_error, 0);
+        assert_eq!(unsafe { gzputc(file, b'x' as c_int) }, b'x' as c_int);
+        assert_eq!(unsafe { gztell(file) }, 1);
+
+        let small = b"hello";
+        assert_eq!(
+            unsafe { gzwrite(file, small.as_ptr().cast::<c_void>(), small.len() as c_uint) },
+            small.len() as c_int
+        );
+        assert_eq!(unsafe { gztell(file) }, 1 + small.len() as z_off_t);
+        assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+
+        // Case 4: failed large gzfwrite -> drop caller buffer -> gzclearerr -> gzputc + gzclose.
+        let fd = unsafe { libc::open(ro_path.as_ptr(), binary_mode(libc::O_RDONLY)) };
+        assert_ne!(fd, -1);
+        let file = unsafe { gzdopen(fd, cmode.as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, 8) }, 0);
+
+        {
+            let large = Box::new([b'C'; 64]);
+            assert_eq!(
+                unsafe { gzfwrite(large.as_ptr().cast::<c_void>(), 1, large.len(), file) },
+                0
+            );
+        }
+        unsafe { gzclearerr(file) };
+        assert_eq!(unsafe { gzputc(file, b'y' as c_int) }, b'y' as c_int);
+        assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
+
+        // Case 5 (Unix): failed large write -> drop caller buffer -> make fd writable
+        // again via dup2 -> gzclearerr -> gzputc + small gzwrite + gzclose.
+        // Without restoring next_in/avail_in, gzclose/gzputc would read freed memory.
+        #[cfg(unix)]
+        {
+            let temp_dir = tempfile::TempDir::new_in(temp_base()).unwrap();
+            let out_path = path(temp_dir.path(), &format!("recovered_{mode}"));
+            let c_out_path = CString::new(out_path.as_str()).unwrap();
+
+            let fd = unsafe { libc::open(ro_path.as_ptr(), binary_mode(libc::O_RDONLY)) };
+            assert_ne!(fd, -1);
+            let writable_fd = unsafe {
+                libc::open(
+                    c_out_path.as_ptr(),
+                    binary_mode(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
+                    0o666,
+                )
+            };
+            assert_ne!(writable_fd, -1);
+
+            let file = unsafe { gzdopen(fd, cmode.as_ptr()) };
+            assert!(!file.is_null());
+            assert_eq!(unsafe { gzbuffer(file, 8) }, 0);
+
+            {
+                let data = Box::new([b'A'; 64]);
+                assert_eq!(
+                    unsafe { gzwrite(file, data.as_ptr().cast::<c_void>(), data.len() as c_uint) },
+                    0
+                );
+            }
+
+            assert_eq!(unsafe { libc::dup2(writable_fd, fd) }, fd);
+            assert_eq!(unsafe { libc::close(writable_fd) }, 0);
+
+            unsafe { gzclearerr(file) };
+            assert_eq!(unsafe { gzputc(file, b'x' as c_int) }, b'x' as c_int);
+            assert_eq!(
+                unsafe { gzwrite(file, b"yz".as_ptr().cast::<c_void>(), 2) },
+                2
+            );
+            assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+            // Verify only the post-recovery bytes were written and no freed data leaked.
+            let reader =
+                unsafe { gzopen(c_out_path.as_ptr(), CString::new("r").unwrap().as_ptr()) };
+            assert!(!reader.is_null());
+            let mut read_buf = [0u8; 32];
+            let n = unsafe {
+                gzread(
+                    reader,
+                    read_buf.as_mut_ptr().cast::<c_void>(),
+                    read_buf.len() as c_uint,
+                )
+            };
+            assert_eq!(n, 3);
+            assert_eq!(&read_buf[..3], b"xyz");
+            assert_eq!(unsafe { gzclose(reader) }, Z_OK);
+        }
+    }
+
+    // Case 6 (Unix): compressed mode where deflate partially consumes the caller buffer
+    // before libc::write fails, leaving next_in in the middle of the freed buffer.
+    #[cfg(unix)]
+    {
+        let temp_dir = tempfile::TempDir::new_in(temp_base()).unwrap();
+        let out_path = path(temp_dir.path(), "recovered_partial.gz");
+        let c_out_path = CString::new(out_path.as_str()).unwrap();
+
+        let fd = unsafe { libc::open(ro_path.as_ptr(), binary_mode(libc::O_RDONLY)) };
+        assert_ne!(fd, -1);
+        let writable_fd = unsafe {
+            libc::open(
+                c_out_path.as_ptr(),
+                binary_mode(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
+                0o666,
+            )
+        };
+        assert_ne!(writable_fd, -1);
+
+        let file = unsafe { gzdopen(fd, CString::new("w0").unwrap().as_ptr()) };
+        assert!(!file.is_null());
+        // out_size = 16 fits the 10-byte gzip header so deflate consumes part of `data`
+        // before filling the output buffer and hitting the write error.
+        assert_eq!(unsafe { gzbuffer(file, 16) }, 0);
+
+        const TOTAL: usize = 80_000;
+        {
+            let data = vec![b'P'; TOTAL];
+            assert_eq!(
+                unsafe { gzwrite(file, data.as_ptr().cast::<c_void>(), data.len() as c_uint) },
+                0
+            );
+        }
+
+        let consumed = unsafe { gztell(file) } as usize;
+        assert!(
+            consumed > 0 && consumed < TOTAL,
+            "expected partial consumption, got consumed={consumed} of {TOTAL}"
+        );
+
+        assert_eq!(unsafe { libc::dup2(writable_fd, fd) }, fd);
+        assert_eq!(unsafe { libc::close(writable_fd) }, 0);
+
+        unsafe { gzclearerr(file) };
+        assert_eq!(unsafe { gzputc(file, b'x' as c_int) }, b'x' as c_int);
+        assert_eq!(
+            unsafe { gzwrite(file, b"yz".as_ptr().cast::<c_void>(), 2) },
+            2
+        );
+        assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+        let reader = unsafe { gzopen(c_out_path.as_ptr(), CString::new("r").unwrap().as_ptr()) };
+        assert!(!reader.is_null());
+        let mut decompressed = vec![0u8; consumed + 16];
+        let n = unsafe {
+            gzread(
+                reader,
+                decompressed.as_mut_ptr().cast::<c_void>(),
+                decompressed.len() as c_uint,
+            )
+        } as usize;
+        assert_eq!(n, consumed + 3);
+        assert!(decompressed[..consumed].iter().all(|&b| b == b'P'));
+        assert_eq!(&decompressed[consumed..consumed + 3], b"xyz");
+        assert_eq!(unsafe { gzclose(reader) }, Z_OK);
+    }
 }
 
 #[test]
