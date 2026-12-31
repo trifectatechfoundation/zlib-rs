@@ -30,7 +30,9 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
     }
 
     let mut ptr = core::ptr::null_mut();
-    let size = items as size_t * size as size_t;
+    let Some(size) = (items as size_t).checked_mul(size as size_t) else {
+        return ptr;
+    };
     if size == 0 {
         return ptr;
     }
@@ -50,7 +52,9 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     let _ = opaque;
 
-    let size = items as size_t * size as size_t;
+    let Some(size) = (items as size_t).checked_mul(size as size_t) else {
+        return core::ptr::null_mut();
+    };
     if size == 0 {
         return core::ptr::null_mut();
     }
@@ -79,7 +83,10 @@ unsafe extern "C" fn zalloc_c_calloc(
         fn calloc(nitems: size_t, size: size_t) -> *mut c_void;
     }
 
-    if items as size_t * size as size_t == 0 {
+    let Some(total_size) = (items as size_t).checked_mul(size as size_t) else {
+        return core::ptr::null_mut();
+    };
+    if total_size == 0 {
         return core::ptr::null_mut();
     }
 
@@ -110,13 +117,17 @@ unsafe extern "C" fn zfree_c(opaque: *mut c_void, ptr: *mut c_void) {
 /// This function is safe to call.
 #[cfg(feature = "rust-allocator")]
 unsafe extern "C" fn zalloc_rust(_opaque: *mut c_void, count: c_uint, size: c_uint) -> *mut c_void {
-    let size = count as usize * size as usize;
+    let Some(size) = (count as usize).checked_mul(size as usize) else {
+        return core::ptr::null_mut();
+    };
     if size == 0 {
         return core::ptr::null_mut();
     }
 
     // internally, we want to align allocations to 64 bytes (in part for SIMD reasons)
-    let layout = Layout::from_size_align(size, ALIGN.into()).unwrap();
+    let Ok(layout) = Layout::from_size_align(size, ALIGN.into()) else {
+        return core::ptr::null_mut();
+    };
 
     // SAFETY: alloc requires that the layout have a nonzero size, so we return null
     // above (and never reach this call) if the requested count * size is zero.
@@ -134,13 +145,17 @@ unsafe extern "C" fn zalloc_rust_calloc(
     count: c_uint,
     size: c_uint,
 ) -> *mut c_void {
-    let size = count as usize * size as usize;
+    let Some(size) = (count as usize).checked_mul(size as usize) else {
+        return core::ptr::null_mut();
+    };
     if size == 0 {
         return core::ptr::null_mut();
     }
 
     // internally, we want to align allocations to 64 bytes (in part for SIMD reasons)
-    let layout = Layout::from_size_align(size, ALIGN.into()).unwrap();
+    let Ok(layout) = Layout::from_size_align(size, ALIGN.into()) else {
+        return core::ptr::null_mut();
+    };
 
     // SAFETY: alloc_zeroed requires that the layout have a nonzero size, so we return
     // null above (and never reach this call) if the requested count * size is zero.
@@ -237,7 +252,10 @@ impl Allocator<'_> {
         // Special case for the Rust `alloc` backed allocator
         #[cfg(feature = "rust-allocator")]
         if self.zalloc == RUST.zalloc {
-            let ptr = unsafe { (RUST.zalloc)(self.opaque, layout.size() as _, 1) };
+            let Ok(allocation_size) = c_uint::try_from(layout.size()) else {
+                return core::ptr::null_mut();
+            };
+            let ptr = unsafe { (RUST.zalloc)(self.opaque, allocation_size, 1) };
 
             debug_assert_eq!(ptr as usize % layout.align(), 0);
 
@@ -277,7 +295,11 @@ impl Allocator<'_> {
 
         // Safety: we assume allocating works correctly in the safety assumptions on
         // `DeflateStream` and `InflateStream`.
-        let Ok(allocation_size) = c_uint::try_from(layout.size() + extra_space) else {
+        let Some(allocation_size) = layout
+            .size()
+            .checked_add(extra_space)
+            .and_then(|size| c_uint::try_from(size).ok())
+        else {
             return core::ptr::null_mut();
         };
         let ptr = unsafe { (self.zalloc)(self.opaque, allocation_size, 1) };
@@ -325,7 +347,10 @@ impl Allocator<'_> {
 
         #[cfg(feature = "rust-allocator")]
         if self.zalloc == RUST.zalloc {
-            let ptr = unsafe { zalloc_rust_calloc(self.opaque, layout.size() as _, 1) };
+            let Ok(allocation_size) = c_uint::try_from(layout.size()) else {
+                return core::ptr::null_mut();
+            };
+            let ptr = unsafe { zalloc_rust_calloc(self.opaque, allocation_size, 1) };
 
             debug_assert_eq!(ptr as usize % layout.align(), 0);
 
@@ -598,9 +623,48 @@ mod tests {
             _marker: PhantomData,
         };
 
-        let Some(len) = (c_uint::MAX as usize).checked_add(1) else {
-            return;
-        };
-        assert!(allocator.allocate_slice_raw::<u8>(len).is_none());
+        for extra in [1usize, 2, 3] {
+            let Some(len) = (c_uint::MAX as usize).checked_add(extra) else {
+                return;
+            };
+
+            assert!(allocator.allocate_slice_raw::<u8>(len).is_none());
+            assert!(allocator.allocate_zeroed_buffer(len).is_none());
+
+            #[cfg(feature = "rust-allocator")]
+            {
+                assert!(RUST.allocate_slice_raw::<u8>(len).is_none());
+                assert!(RUST.allocate_zeroed_buffer(len).is_none());
+            }
+
+            #[cfg(feature = "c-allocator")]
+            {
+                assert!(C.allocate_slice_raw::<u8>(len).is_none());
+                assert!(C.allocate_zeroed_buffer(len).is_none());
+            }
+        }
+
+        // Also verify element counts that fit in `c_uint` when total byte size overflows `c_uint`.
+        let u16_len = (c_uint::MAX as usize) / 2 + 2;
+        if u16_len
+            .checked_mul(core::mem::size_of::<u16>())
+            .is_some_and(|bytes| c_uint::try_from(bytes).is_err())
+        {
+            assert!(allocator.allocate_slice_raw::<u16>(u16_len).is_none());
+
+            #[cfg(feature = "rust-allocator")]
+            assert!(RUST.allocate_slice_raw::<u16>(u16_len).is_none());
+
+            #[cfg(feature = "c-allocator")]
+            assert!(C.allocate_slice_raw::<u16>(u16_len).is_none());
+        }
+
+        // Raw Rust allocator callbacks must return NULL instead of overflowing or panicking
+        // when `count * size` exceeds `isize::MAX` (64-bit) or overflows `usize` (32-bit).
+        #[cfg(feature = "rust-allocator")]
+        unsafe {
+            assert!(zalloc_rust(ptr::null_mut(), c_uint::MAX, c_uint::MAX).is_null());
+            assert!(zalloc_rust_calloc(ptr::null_mut(), c_uint::MAX, c_uint::MAX).is_null());
+        }
     }
 }

@@ -749,19 +749,20 @@ pub unsafe extern "C" fn gzbuffer(file: gzFile, size: c_uint) -> c_int {
     }
 
     // Check and set requested size.
-    let size = size as usize;
-    if size.checked_mul(2).is_none() {
-        // We must be able to double the requested size, because one of the two
-        // buffers (state.input in write mode, state.output in read mode) will be
-        // allocated as twice the requested size. Note: Because the C API specifies `size`
-        // is an unsigned int, but we use usize to represent the buffer sizes internally,
-        // this error condition is impossible to trigger in the common case where int
-        // is 32 bits and usize is 64 bits.
+    // We must be able to double the requested size within `c_uint` (and `usize`),
+    // because one of the two buffers (`state.input` in write mode, `state.output`
+    // in read mode) is allocated as twice the requested size, and buffer lengths
+    // are tracked in `c_uint` (`uInt`) counters such as `have`, `avail_in`, and
+    // `avail_out`.
+    let Some(doubled) = size.checked_mul(2) else {
+        return -1;
+    };
+    if usize::try_from(doubled).is_err() {
         return -1;
     }
 
     // Use a minimum buffer size of 8 to work with flush semantics elsewhere in the implementation.
-    state.want = Ord::max(size, 8);
+    state.want = Ord::max(size as usize, 8);
 
     0
 }
@@ -1227,17 +1228,16 @@ unsafe fn gz_look(state: &mut GzState) -> Result<(), ()> {
     // Allocate buffers if needed.
     if state.input.is_null() {
         let capacity = state.in_capacity();
-        state.in_size = capacity;
         let Some(input) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
             // Safety: The caller confirmed the validity of state.
             unsafe { gz_error(state, Some((Z_MEM_ERROR, "out of memory"))) };
             return Err(());
         };
         state.input = input.as_ptr();
+        state.in_size = capacity;
 
         if state.output.is_null() {
             let capacity = state.out_capacity();
-            state.out_size = capacity;
             let Some(output) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
                 // Safety: The caller confirmed the validity of state, and free_buffers checks
                 // for null input and output pointers internally.
@@ -1247,6 +1247,7 @@ unsafe fn gz_look(state: &mut GzState) -> Result<(), ()> {
                 return Err(());
             };
             state.output = output.as_ptr();
+            state.out_size = capacity;
         }
 
         // Allocate memory for inflate.
@@ -1754,20 +1755,19 @@ fn gz_init(state: &mut GzState) -> Result<(), ()> {
     // ensure that we always have state.want bytes available for exclusive use
     // by gzprintf.
     let capacity = state.in_capacity();
-    state.in_size = capacity / 2;
     let Some(input) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
         // Safety: The caller confirmed the validity of state.
         unsafe { gz_error(state, Some((Z_MEM_ERROR, "out of memory"))) };
         return Err(());
     };
     state.input = input.as_ptr();
+    state.in_size = capacity / 2;
     // Note: zlib-ng fills the input buffer with zeroes here, but it's unneeded.
 
     // Only need output buffer and deflate state if compressing.
     if !state.direct {
         // Allocate output buffer.
         let capacity = state.out_capacity();
-        state.out_size = capacity;
         let Some(output) = ALLOCATOR.allocate_slice_raw::<u8>(capacity) else {
             unsafe { free_buffers(state) };
             // Safety: The caller confirmed the validity of state.
@@ -1775,6 +1775,7 @@ fn gz_init(state: &mut GzState) -> Result<(), ()> {
             return Err(());
         };
         state.output = output.as_ptr();
+        state.out_size = capacity;
 
         // Allocate deflate memory, set up for gzip compression.
         state.stream.zalloc = Some(ALLOCATOR.zalloc);
@@ -3336,13 +3337,89 @@ mod tests {
             unsafe { file.cast::<GzState>().as_ref().unwrap().want },
             1024
         );
+        // Request the maximum buffer size whose doubled capacity fits in `c_uint`.
+        assert_eq!(unsafe { gzbuffer(file, c_uint::MAX / 2) }, 0);
+        assert_eq!(
+            unsafe { file.cast::<GzState>().as_ref().unwrap().want },
+            (c_uint::MAX / 2) as usize
+        );
         // Request a very small buffer size. gzbuffer should instead use the min size, 8 bytes.
         assert_eq!(unsafe { gzbuffer(file, 5) }, 0);
         assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().want }, 8);
+        // Request sizes that cannot be doubled within `c_uint`. gzbuffer should reject them
+        // and leave the configured size unchanged.
+        for bad_size in [c_uint::MAX / 2 + 1, 0x8000_0001, c_uint::MAX] {
+            assert_eq!(unsafe { gzbuffer(file, bad_size) }, -1);
+            assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().want }, 8);
+        }
         // Call gzdirect to force the allocation of buffers. After that, gzbuffer should fail.
         assert_eq!(unsafe { gzdirect(file) }, 1);
         assert_eq!(unsafe { gzbuffer(file, 1024) }, -1);
         assert_eq!(unsafe { file.cast::<GzState>().as_ref().unwrap().want }, 8);
         assert_eq!(unsafe { gzclose(file) }, Z_OK);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "lseek is not implemented"
+    )]
+    fn test_gzbuffer_large_transparent_write() {
+        let mut fds = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+        let file = unsafe { gzdopen(fds[1], c!(b"wT\0")) };
+        assert!(!file.is_null());
+
+        // Sizes that overflow `c_uint` when doubled must be rejected instead of truncating
+        // the allocation size on 64-bit targets.
+        for bad_size in [c_uint::MAX / 2 + 1, 0x8000_0001, c_uint::MAX] {
+            assert_eq!(unsafe { gzbuffer(file, bad_size) }, -1);
+            assert_eq!(
+                unsafe { file.cast::<GzState>().as_ref().unwrap().want },
+                GZBUFSIZE
+            );
+        }
+
+        let payload = b"abc";
+        assert_eq!(
+            unsafe { gzwrite(file, payload.as_ptr().cast::<c_void>(), payload.len() as _) },
+            payload.len() as c_int
+        );
+        assert_eq!(unsafe { gzclose(file) }, Z_OK);
+
+        let mut out = [0u8; 8];
+        let n = unsafe { libc::read(fds[0], out.as_mut_ptr().cast::<c_void>(), out.len()) };
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(n, payload.len() as isize);
+        assert_eq!(&out[..payload.len()], payload);
+
+        // Defense-in-depth: even if `want` exceeds `c_uint::MAX / 2`, `gz_init` must fail with
+        // `Z_MEM_ERROR` rather than truncating the allocation to 2 bytes, and leave `in_size == 0`.
+        if let Some(oversized_want) = (c_uint::MAX as usize / 2).checked_add(2) {
+            if oversized_want.checked_mul(2).is_some() {
+                let mut fds = [0 as c_int; 2];
+                assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+                let file = unsafe { gzdopen(fds[1], c!(b"wT\0")) };
+                assert!(!file.is_null());
+                unsafe { file.cast::<GzState>().as_mut().unwrap().want = oversized_want };
+
+                assert_eq!(
+                    unsafe { gzwrite(file, payload.as_ptr().cast::<c_void>(), payload.len() as _) },
+                    0
+                );
+                let mut err = Z_OK;
+                let _ = unsafe { gzerror(file, &mut err) };
+                assert_eq!(err, Z_MEM_ERROR);
+                let state = unsafe { file.cast::<GzState>().as_ref().unwrap() };
+                assert!(state.input.is_null());
+                assert_eq!(state.in_size, 0);
+
+                assert_eq!(unsafe { gzclose(file) }, Z_MEM_ERROR);
+                unsafe { libc::close(fds[0]) };
+            }
+        }
     }
 }
