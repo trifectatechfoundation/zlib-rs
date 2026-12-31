@@ -109,7 +109,7 @@ struct z_stream {
 }
 ```
 
-These functions can run arbitrary logic, so long as they satisfy their contract. This mechanism can be used e.g. on embedded systems to use an array in static memory as the working memory for (de)compression. For more information see the [`z_stream`](https://docs.rs/zlib-rs/latest/zlib_rs/c_api/struct.z_stream.html) documentation.
+These functions can run arbitrary logic, so long as they satisfy their contract. This mechanism can be used e.g. on embedded systems to use an array in static memory as the working memory for (de)compression. For more information see the [`z_stream`](https://docs.rs/libz-rs-sys/latest/libz_rs_sys/struct.z_stream.html) documentation.
 
 For convenience we provide two default memory allocators:
 
