@@ -30,7 +30,7 @@ impl<'a, T> WeakSliceMut<'a, T> {
         (self.ptr, self.len)
     }
 
-    pub(crate) fn as_slice(&self) -> &'a [T] {
+    pub(crate) fn as_slice(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -81,7 +81,7 @@ impl<'a, T, const N: usize> WeakArrayMut<'a, T, N> {
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &'a [T] {
+    pub(crate) fn as_slice(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.ptr.cast(), N) }
     }
 
