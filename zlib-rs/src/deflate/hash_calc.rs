@@ -66,6 +66,7 @@ impl StandardHashCalc {
         let slice = &slice[..Ord::min(slice.len(), count + 3)];
 
         let w_mask = state.w_mask();
+        let prev = &mut state.prev.as_mut_slice()[..=w_mask];
         for (i, w) in slice.windows(4).enumerate() {
             let idx = string as u16 + i as u16;
 
@@ -75,7 +76,7 @@ impl StandardHashCalc {
 
             let head = state.head.as_slice()[hm];
             if head != idx {
-                state.prev.as_mut_slice()[idx as usize & w_mask] = head;
+                prev[idx as usize & w_mask] = head;
                 state.head.as_mut_slice()[hm] = idx;
             }
         }
@@ -120,6 +121,7 @@ impl RollHashCalc {
         let slice = &state.window.filled()[string + Self::HASH_CALC_OFFSET..][..count];
 
         let w_mask = state.w_mask();
+        let prev = &mut state.prev.as_mut_slice()[..=w_mask];
         for (i, val) in slice.iter().copied().enumerate() {
             let idx = string as u16 + i as u16;
 
@@ -129,7 +131,7 @@ impl RollHashCalc {
 
             let head = state.head.as_slice()[hm];
             if head != idx {
-                state.prev.as_mut_slice()[idx as usize & w_mask] = head;
+                prev[idx as usize & w_mask] = head;
                 state.head.as_mut_slice()[hm] = idx;
             }
         }
